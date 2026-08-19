@@ -1,0 +1,18 @@
+[project]
+name = "heathcote2026-bayesian-sl"
+version = "0.1.0"
+description = "Bayesian sea level inversions (Heathcote 2026)"
+authors = [
+    {name = "Dan", email = "d.a.heathcote@gmail.com"}
+]
+requires-python = ">=3.12,<4.0"
+dependencies = [
+    "pyslfp[dev] (>=2.0.3,<3.0.0)"
+]
+
+[tool.poetry]
+package-mode = false
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
