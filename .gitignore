@@ -11,3 +11,9 @@ __pycache__/
 .vscode/
 .idea/
 .DS_Store
+
+# Generated script output (figures and metrics)
+output_plots_*/
+
+# The paper itself is not part of the repository
+Bayesian_Paper.pdf
