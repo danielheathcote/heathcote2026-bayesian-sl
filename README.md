@@ -237,7 +237,7 @@ metrics files named here, or in the log of the run.
 | Table 1 and Section 4.2.2: errors of the WMB estimate | `grace_bias.py` | the log; `grace_bias_wmb_study.txt` |
 | Section 4.3.2: error of the spatial average | `altimetry_bias.py` | the log |
 | Table 2: altimetry solution against spacing | `preconditioner_study.py` | `altimetry-spacing/spacing.txt` |
-| Table 3 and Fig. 4: the low-rank posteriors | `joint_inversion.py` | `low_rank_table.txt`, `low_rank_eigenvalues.png` |
+| Table 3 and Fig. 4: the low-rank posteriors | `joint_inversion.py` | `joint_metrics.txt` (the section on the low-rank posteriors), `low_rank_eigenvalues.png` |
 | Fig. 5: true load and estimates | `grace_inversion.py` | `grace_posterior_maps.png` |
 | Fig. 6: covariance functions of the total load | `grace_inversion.py` | `grace_covariance_maps.png` |
 | Fig. 7: densities of the regional averages | `grace_inversion.py` | `grace_regional_pdfs.png` |
