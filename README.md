@@ -7,108 +7,88 @@ Code accompanying:
 > *A scalable Bayesian framework for modern sea-level inference*,
 > Geophysical Journal International (2026).
 
-This repository contains the scripts that generate **all the results and figures in the
-paper**. There is no observational data associated with the paper: every experiment is
-synthetic, so the scripts are self-contained and reproduce the published experiments from
-a fresh checkout. They do so up to the random draw described under
-[Reproducibility](#reproducibility) below — results are equivalent to the published ones,
-not identical with them.
+This repository contains the scripts that produce **every result and figure of the revised
+paper**, together with a statement of the formulation that they implement
+([`FORMULATION.md`](FORMULATION.md)). No observational data are inverted in the paper: every
+experiment is synthetic. The prior and noise models are, however, built from published data
+products, which the scripts download and reduce (see [Data](#data)).
+
+The scripts of the paper as first submitted, which used a different model and simpler prior
+and noise distributions, are in the history of this repository (commit `5e7a145`).
 
 ## What the code does
 
 The paper sets out an infinite-dimensional Bayesian framework for inferring modern-day
-sea-level change and surface mass redistribution, built on gravitationally
-self-consistent sea-level physics and adjoint sea-level theory. The numerics are
-matrix-free — iterative solvers plus randomised low-rank decompositions — so the
-inversions run at full observational resolution on a laptop.
+sea-level change and surface mass redistribution from satellite gravity and ocean altimetry,
+built on gravitationally self-consistent sea-level physics and adjoint sea-level theory. The
+unknowns are four fields, each a change between two consecutive annual means: the thickness
+of the ice sheets, the water stored on the remaining land, the steric sea-level change and
+the direct manometric sea-level change. Coastlines and ice margins enter through the forward
+operator. All of the numerics are matrix-free.
 
-The scripts fall into two groups, matching the structure of the paper.
+The experiments, in the order of the paper:
 
-**Error quantification for standard estimators** (Section 3). These compute analytical
-Gaussian error distributions for two widely used estimators, showing that both carry
-systematic biases and understated uncertainties:
-
-- `grace_bias.py` — the Wahr, Molenaar & Bryan (1998) ("WMB") method for regional
-  surface-mass averages from satellite gravity, which neglects the induced water load
-  from the sea-level equation.
-- `altimetry_bias.py` — the standard area-averaging estimator of global-mean sea-level
-  rise (GMSLR) from ocean altimetry, evaluated against a three-component physical model
-  (ice thickness, sterodynamic sea level, vertically averaged ocean density).
-
-**Bayesian inversions** (Section 5). These invert synthetic observations for the
-underlying model state and push the posterior forward onto quantities of interest:
-
-- `grace_inversion.py` — inversion of synthetic GRACE/FO potential coefficients for the
-  total surface mass load, head-to-head against WMB. Includes regional load averages,
-  degree-one recovery, prior/posterior covariance maps and estimator-kernel diagnostics.
-- `altimetry_inversion.py` — inversion of synthetic altimetry for the three-component
-  ocean/ice state under exact ocean mass conservation.
-- `joint_inversion.py` — the headline experiment: altimetry-only, GRACE-only and joint
-  inversions run on the *same* synthetic scenario, so the information gain from each
-  sensor can be read off directly. Quantities of interest are decomposed into the
-  barystatic / steric / dynamic-manometric split of Gregory et al. (2019).
-
-`altimetry_inversion.py` is the single-sensor altimetry case in isolation. It is not
-needed to reproduce the paper — `joint_inversion.py` covers the altimetry-only case
-alongside the others — and it is therefore excluded from the default `run_all.sh` set.
-
-## Reproducibility
-
-The synthetic true model and the observational noise are drawn afresh on every run: the
-random seed is deliberately **not** fixed. Re-running these scripts therefore reproduces
-the paper's results in the sense that matters — the same distributions, the same
-information content, the same conclusions — but the numbers will not match digit for
-digit, and the maps will not match pixel for pixel.
-
-What this does and does not affect follows from the problem being linear and Gaussian. The
-posterior covariance depends only on the forward operators, the prior and the noise
-covariance — *not* on the data. The quantities that carry the argument of the paper
-therefore do not depend on the draw at all: posterior variances and variance reductions,
-covariance functions and maps, estimator kernels, and the analytical error distributions of
-the two bias scripts. What the draw changes is the particular realisation — the synthetic
-truth, the synthetic data, and hence the posterior expectations conditioned on them.
-
-That is not a limitation, because the posterior expectation of one arbitrary draw is not
-the object of interest. These are synthetic experiments about *uncertainty* — how much a
-given observing system tells you about a given quantity — and that answer is the same on
-every run. 
-
-There is a second and much smaller source of variation, numerical rather than statistical:
-the covariance work uses randomised low-rank decompositions, and the pointwise standard
-deviation maps are Monte Carlo estimates controlled by `--std-samples`. Those quantities
-are thus reproducible to the accuracy of the randomised algorithm rather than exactly, so
-a reported variance reduction may move slightly between runs.
-
-Should you need a run to be repeatable, `np.random.seed(...)` at the top of the script
-concerned is sufficient: both the sampling and the randomised linear algebra draw through
-NumPy's legacy global generator.
+- **The prior** (Section 3). `prior_fit.py` fits the scale and exponent of each prior to the
+  spectrum of its source, through the geographic support of the field.
+- **The errors of standard estimators** (Section 4). `grace_bias.py` computes the whole
+  error, under the prior, of a representative estimate of regional mass change by the method
+  of Wahr, Molenaar & Bryan (1998) ("WMB"), and `altimetry_bias.py` that of the spatial
+  average of altimetry data as an estimate of global mean sea-level rise (GMSLR).
+- **Synthetic inversions with the truth drawn from the prior** (Sections 6.1 and 6.2).
+  `grace_inversion.py` inverts synthetic satellite gravity data, with regional averages of
+  the load, the degree-one coefficients, covariance functions and the sensitivity of each
+  result to the prior. `joint_inversion.py` inverts gravity data alone, altimetry data alone
+  and the two together for the same truth, and decomposes global and regional sea-level
+  change into steric and manometric parts. `altimetry_inversion.py` is the altimetry case on
+  its own; `joint_inversion.py` covers it, and it supplies no result of the paper.
+- **Inversions of truths not drawn from the prior** (Section 6.3). `grace_coverage.py` tests
+  the gravity inversion and the WMB estimate on thirteen one-year changes of the ESA Earth
+  System Model, version 3.0, and `joint_inversion.py` (with `--mismatch-years`) tests the
+  joint inversion on the same years, with the steric change from the EN4 analyses.
+- **Numerical checks** (Section 5.2). `truncation_check.py` tests the truncation of the
+  calculations, `preconditioner_study.py` measures the altimetry solution as the data grow
+  denser, and `joint_inversion.py` (with `--low-rank-posterior`) builds the low-rank
+  posteriors.
 
 ## Repository layout
 
 ```
+FORMULATION.md              the formulation that the scripts implement
+pyproject.toml, poetry.lock the environment
 scripts/
-  run_all.sh                  driver: runs the scripts with one consistent argument set
-  grace_bias.py               Section 3.1  — WMB method bias
-  altimetry_bias.py           Section 3.2  — altimetry averaging bias
-  grace_inversion.py          Section 5.1  — Bayesian GRACE inversion
-  altimetry_inversion.py      Bayesian altimetry inversion alone (no paper figures)
-  joint_inversion.py          Section 5.2  — joint GRACE + altimetry inversion
-  grace_utils.py              physics setup, priors/noise and plotting for the GRACE scripts
-  altimetry_utils.py          ditto for the altimetry scripts (3-component model, QoI operators)
-  joint_utils.py              ditto for the joint inversion (reuses the two above)
-  output_plots_*/             generated figures and metrics (created on first run, gitignored)
-pyproject.toml, poetry.lock   the pinned environment
+  run_all.sh                driver: one consistent set of arguments for the six experiments
+  server_runs.sh            driver: the runs of the paper, stage by stage
+  study_options.sh          the same configuration, for preconditioner_study.py
+  timed.py                  wall time and peak memory of a command
+  common.py                 the model, operators, priors, noise and solvers shared by all
+  figures.py                the figures shared by the experiments
+  prior_fit.py              Section 3.4: the fit of the priors to their sources
+  grace_bias.py             Section 4.2: the errors of the WMB estimate
+  altimetry_bias.py         Section 4.3: the error of the spatial average of altimetry
+  grace_inversion.py        Section 6.1: inversion of satellite gravity
+  altimetry_inversion.py    inversion of altimetry alone (no result of the paper)
+  joint_inversion.py        Sections 6.2 and 6.3.2, and the low-rank posteriors of 5.2.5
+  grace_coverage.py         Section 6.3.1: gravity, truths not drawn from the prior
+  truncation_check.py       Sections 3.5 and 5.2.1: the truncation
+  preconditioner_study.py   Section 5.2.3: preconditioners, and the altimetry solution
+                            against the spacing of the data
+  vecchia.py                the sparse nearest-neighbour inverse used for the altimetry block
+  esm_loads.py              data: loads of the ESA Earth System Model
+  en4_steric.py             data: steric sea-level change from the EN4 analyses
+  grace_covariance.py       data: the error covariance of ITSG-Grace2018
+  gia_statistics.py         data: the error of the GIA correction (Caron et al. 2018)
+  ddk_filter.py             data: the DDK filters
+  output_plots_*/           generated figures and metrics (created on first run, not tracked)
 ```
 
-The `*_utils.py` modules hold the shared machinery: construction of the `EarthState` and
-Sobolev model spaces, the fingerprint and observation operators, the prior and noise
-measures, and the push-forward operators for the quantities of interest. Their module
-docstrings document the model space and the sea-level terminology used throughout, and
-are the right place to start when reading the code.
+`common.py` holds the shared machinery and is the place to start when reading the code,
+alongside `FORMULATION.md`. Six further scripts are kept as they stood when the experiments
+were developed and supply no result of the paper: `esm_figures.py`, `grace_noise_figures.py`,
+`grace_heldout.py`, `grace_mascon.py`, `gia_ensemble.py` and `recycling.py`.
 
 ## Installation
 
-Requires **Python 3.12** and [Poetry](https://python-poetry.org/) (>= 2.0).
+Requires **Python 3.12 or later** and [Poetry](https://python-poetry.org/) (>= 2.0).
 
 ```bash
 git clone https://github.com/danielheathcote/heathcote2026-bayesian-sl.git
@@ -116,245 +96,218 @@ cd heathcote2026-bayesian-sl
 poetry install
 ```
 
-Poetry is configured (`poetry.toml`) to create the virtualenv in-project at `.venv/`.
-The only direct dependency is [`pyslfp`](https://github.com/da380/pyslfp), which pulls in
-[`pygeoinf`](https://github.com/da380/pygeoinf) along with `pyshtools`, `numpy`,
-`scipy`, `matplotlib` and `cartopy`. `poetry.lock` pins `pyslfp` 2.0.3 and `pygeoinf`
-1.8.9 — the versions used for the published results.
+Poetry is configured (`poetry.toml`) to create the virtualenv in-project at `.venv/`. The
+dependencies are [`pyslfp`](https://github.com/da380/pyslfp), which brings
+[`pygeoinf`](https://github.com/da380/pygeoinf), `pyshtools`, `numpy`, `scipy`, `matplotlib`
+and `cartopy` with it, and `gsw` and `pandas`, which only the data stage uses. `poetry.lock`
+pins `pyslfp` 4.3.1 and `pygeoinf` 2.5.1, the versions with which the results of the paper
+were obtained (with `planetmodel` 3.0.0, `pyshtools` 4.14.1, `ducc0` 0.41.0, `numpy` 2.5.3,
+`scipy` 1.18.1 and Python 3.12.13).
 
-Note that `poetry install` does not build this project itself: `pyproject.toml` sets
-`package-mode = false`, since the repository is a collection of scripts rather than a
-library. The scripts import their `*_utils` modules as plain siblings, so they must be
-run from within `scripts/`.
+`poetry install` does not build this project itself: `pyproject.toml` sets
+`package-mode = false`, since the repository is a collection of scripts and not a library.
+The scripts import one another as plain siblings, and the drivers change to `scripts/`
+themselves.
 
-The first run needs network access: `pyslfp` downloads the PREM Love-number dataset and
-the ice/basin shapefiles on demand, and `cartopy` fetches coastline data for the map
-plots. Both cache locally, so subsequent runs are offline.
+Without Poetry, any Python 3.12 environment with `pyslfp>=4.3.1`, `gsw` and `pandas`
+installed will do; point the drivers at it with `PYTHON=/path/to/python`.
+
+## Data
+
+The prior and noise models, and the truths of Section 6.3, are built from published data
+products. One command fetches and reduces them all:
+
+```bash
+cd scripts
+poetry run ./server_runs.sh data
+```
+
+| Product | Used for | Script |
+| --- | --- | --- |
+| ESA Earth System Model, 1995–2006 (Dobslaw et al. 2015) and version 3.0, 2007–2020 (Shihora et al. 2026) | the priors of the ice, the land water and the direct manometric sea-level change; the truths of Section 6.3 | `esm_loads.py` |
+| EN4 analyses of temperature and salinity, EN.4.2.2 (Good et al. 2013) | the steric prior; the steric truths of Section 6.3.2 | `en4_steric.py` |
+| ITSG-Grace2018 normal equations to degree 96 (Mayer-Gürr et al. 2018; Kvas et al. 2019) | the error covariance of the gravity data | `grace_covariance.py` |
+| Statistics of the GIA correction (Caron et al. 2018) | the error of that correction in both data sets | `gia_statistics.py` |
+| DDK filters (Kusche 2007; Kusche et al. 2009) | the WMB estimate | `ddk_filter.py` |
+
+The downloads are large: the archives of the Earth System Model are about 0.5 GB for each
+component and year, the normal equations 24 files of 0.44 GB, and the GIA statistics 1.3 GB
+of text. Each is reduced as it arrives, and what is kept comes to about 1 GB. The data go
+to `~/.pyslfp_data`, beside the Love numbers, ice models and region outlines that `pyslfp`
+downloads on demand, or to the folder named by `PYSLFP_DATA`. On a machine whose home
+directory is a network share, keep both the environment and the data on a local disk.
+
+The first run also needs network access for `pyslfp`'s own data and for the coastlines that
+`cartopy` fetches for the maps. Both are cached.
 
 ## Running
 
-### Everything at once
+### A quick check
 
-`run_all.sh` is the intended entry point. It runs the scripts with a single consistent
-set of arguments — the settings used for the paper — and handles the interaction between
-BLAS/OpenMP threading and the scripts' own process-level parallelism.
+`FAST=1` runs everything at low resolution (degree 64, gravity data to degree 32, altimetry
+at 8° spacing), in minutes:
 
 ```bash
 cd scripts
-poetry run ./run_all.sh                 # the default set (reproduces the paper)
-poetry run ./run_all.sh all             # adds altimetry_inversion.py
-poetry run ./run_all.sh list            # show the script sets and exit
-poetry run ./run_all.sh grace_bias joint_inversion   # run exactly these, in order
+FAST=1 poetry run ./run_all.sh all
 ```
 
-`poetry run` puts the project virtualenv on `PATH`, which is how the script's default
-`PYTHON=python` finds the right interpreter; alternatively set `PYTHON` explicitly. On
-Windows, where there is no execute permission bit, run the script through WSL or Git Bash
-as `bash run_all.sh`.
+It needs the data above. The results are qualitatively right but are **not** those of the
+paper, and the run says so on its first lines.
 
-Parallelism is controlled by environment variables:
+### The six experiments
+
+`run_all.sh` runs the experiment scripts with one consistent set of arguments, those of the
+paper, and handles the interaction between threading and the scripts' own process-level
+parallelism.
+
+```bash
+poetry run ./run_all.sh                 # grace_bias, altimetry_bias, grace_inversion, joint_inversion
+poetry run ./run_all.sh all             # adds grace_coverage and altimetry_inversion
+poetry run ./run_all.sh list            # show the script sets and exit
+poetry run ./run_all.sh grace_bias joint_inversion   # exactly these, in order
+```
+
+The settings are environment variables. The main ones:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `PARALLEL` | `1` | Pass `--parallel --max-jobs` to each script. `0` runs everything serially. |
-| `MAX_JOBS` | `cores / N_THREADS` | Cap on worker processes. |
-| `N_THREADS` | `1` | Threads per process for the BLAS/OpenMP backends. |
 | `PYTHON` | `python` | Interpreter to use. |
-| `FAST` (or `TEST`) | `0` | `1` selects the reduced-resolution test settings (see below). |
-| `LMAX` | `256`, or `64` under `FAST` | Maximum spherical harmonic degree. |
-| `OBS_DEGREE_VAL` | `100`, or `32` under `FAST` | GRACE observation truncation degree. |
-| `SPACING` | `1.0`, or `8.0` under `FAST` | Altimetry observation spacing, in degrees. |
-| `STD_SAMPLES` | `100`, or `10` under `FAST` | Samples behind the joint inversion's posterior-std maps. |
+| `CPU_BUDGET` | physical cores less one | Cores the run may use. Set it on a shared machine. |
+| `N_THREADS`, `MAX_JOBS` | `1`, `CPU_BUDGET / N_THREADS` | Threads for each worker process, and the number of workers. |
+| `PARALLEL` | `1` | `0` runs the scripts serially. |
+| `SEED` | unset | Every random draw of every script from this seed, so that a run can be repeated. |
+| `FAST` (or `TEST`) | `0` | `1` selects the low-resolution settings. |
+| `LMAX`, `OBS_DEGREE_VAL`, `SPACING` | `383`, `96`, `1.0` | Truncation degree, degree of the gravity data, spacing of the altimetry data in degrees. |
+| `OCEAN_CASE` | `partly` | The ocean in the gravity-only experiments: `partly` is the ocean-removed case of the paper (a residual of 2 mm), `full` the ocean present in full. |
+| `ICE_MODULATION` | `margin` | `none` gives the uniform ice prior. |
+| `TRUTH_MEAN`, `PRIOR_TRUTHS`, `LESS_DEGREE_ONE` | `kept`, `0`, `0` | The cases of `grace_coverage.py`: the mean ice change removed from the truths (`ice-removed`), truths drawn from the prior, degree one not scored. |
+| `MISMATCH_YEARS` | unset | `"2007 2020"` adds the test of Section 6.3.2 to `joint_inversion.py`; `MISMATCH_PRIOR_TRUTHS` and `MISMATCH_TRUTH_MEAN` select its reference and diagnostic cases. |
+| `LOW_RANK` | unset | `"3000 12000"` adds the low-rank posteriors to `joint_inversion.py`. |
+| `INV_EXTRA` | unset | Replaces the extra options of the inversion scripts. |
+
+The header of `run_all.sh` lists the rest, and the arrays near its top hold the parameters of
+the priors and the noise, each with a comment on where it comes from. Each script is also a
+standalone `argparse` program: `python grace_inversion.py --help` lists every option.
+
+### The runs of the paper
+
+`server_runs.sh` makes the runs of the paper stage by stage, and copies the outputs of each
+run, with its log, to a folder of `RESULTS` (default `scripts/results/`):
 
 ```bash
-MAX_JOBS=8 N_THREADS=2 poetry run ./run_all.sh    # 8 workers x 2 threads each
-PARALLEL=0 poetry run ./run_all.sh                # serial
+export SEED=2026 CPU_BUDGET=32
+./server_runs.sh data          # once
+./server_runs.sh prior-fit     # before production
+./server_runs.sh production
+./server_runs.sh cases
+./server_runs.sh low-rank
+./server_runs.sh spacing
+./server_runs.sh truncation
 ```
 
-The threading variables must be exported before Python starts, because each backend reads
-them at library load time — this is why the script sets them rather than the Python code.
-The default of one thread per process is deliberate: these workloads scale better across
-processes than across BLAS threads.
+| Stage | Folder of `RESULTS` | What it is | In the paper |
+| --- | --- | --- | --- |
+| `prior-fit` | (`output_plots_prior_fit/`) | the fit of the priors to their sources | Section 3.4, Fig. 2, Table B2 |
+| `production` | `main/` | the six experiments, with the test of the joint inversion on the thirteen truths | Sections 4 and 6; Figs 1, 3, 5–13; Tables 1, 4–9 |
+| `cases` | `coverage-prior-truths/` | gravity test, truths drawn from the prior | Table 8, first row |
+| | `coverage-ice-mean-removed/` | gravity test, mean ice change removed | Table 8, third row |
+| | `coverage-ice-uniform/` | gravity test, uniform ice prior | Table 8, fourth row |
+| | `coverage-ocean-full/`, `coverage-ocean-full-less-degree-one/`, `inversion-ocean-full/` | gravity with the ocean present in full | Table 8, last two rows; Section 6.3.1 |
+| | `joint-prior-truths/` | joint test, truths drawn from the prior | Section 6.3.2, the reference |
+| | `joint-ice-mean-removed/`, `joint-manometric-mean-removed/` | joint test, a mean removed from the truths | Section 6.3.2 |
+| | `coverage-ocean-removed/` | gravity test with a residual of 0.2 mm | not used |
+| `low-rank` | `low-rank/` | the low-rank posteriors | Section 5.2.5, Table 3, Fig. 4 |
+| `spacing` | `altimetry-spacing/` | the altimetry solution against the spacing of the data | Section 5.2.3, Table 2 |
+| `truncation` | (`output_plots_truncation_check/`) | the truncation at degree 383 against degree 511 | Sections 3.5 and 5.2.1 |
 
-Resolution aside, the shared parameters live in clearly marked arrays near the top of
-`run_all.sh` — prior orders and length scales, noise calibration, and the per-script plot
-selections. Editing those arrays is the intended way to vary a run, since it keeps the
-settings consistent across the scripts that share a parameterisation.
+The results of the paper were obtained with `SEED=2026` and `CPU_BUDGET=32` on a single
+server with two 32-core processors (AMD EPYC 9334); `spacing` uses 16 cores.
 
-### Individual scripts
+## Which script makes which figure and table
 
-Each script is a standalone `argparse` program; `--help` lists every option with its
-default.
+File names are those in `output_plots_<script>/`. Numbers quoted in the text are in the
+metrics files named here, or in the log of the run.
 
-```bash
-cd scripts
-poetry run python grace_inversion.py --help
-poetry run python grace_inversion.py --lmax 128 --plot-pdfs
-```
-
-Defaults are chosen so a bare invocation does the physics but produces little output.
-Plot selection is opt-in:
-
-| Script | Plot flags | `--all` |
+| In the paper | Script | Output |
 | --- | --- | --- |
-| `grace_bias.py` | `--plot-maps` (the error-PDF figure is always produced) | — |
-| `altimetry_bias.py` | `--plot-maps` (the error-PDF figure is always produced) | — |
-| `grace_inversion.py` | `--plot-maps`, `--plot-pdfs`, `--plot-target-degree`, `--prior-sensitivity` | all four |
-| `altimetry_inversion.py` | `--plot-maps`, `--plot-pdfs`, `--plot-regions`, `--plot-gmsl-split` | all four |
-| `joint_inversion.py` | `--plot-maps`, `--plot-pdfs`, `--plot-regions`, `--plot-gmsl-split`, `--map-all-cases` | the first four, *not* `--map-all-cases` |
+| Fig. 1: the prior of the ice sheets | `grace_bias.py` | `grace_bias_ice_prior.png` |
+| Fig. 2: the priors against their sources | `prior_fit.py` | `prior_fit_paper.png`; `prior_fit.txt` |
+| Fig. 3: a sample from the prior | `altimetry_bias.py` | `prior_sample_fields.png` |
+| Table 1 and Section 4.2.2: errors of the WMB estimate | `grace_bias.py` | the log; `grace_bias_wmb_study.txt` |
+| Section 4.3.2: error of the spatial average | `altimetry_bias.py` | the log |
+| Table 2: altimetry solution against spacing | `preconditioner_study.py` | `altimetry-spacing/spacing.txt` |
+| Table 3 and Fig. 4: the low-rank posteriors | `joint_inversion.py` | `low_rank_table.txt`, `low_rank_eigenvalues.png` |
+| Fig. 5: true load and estimates | `grace_inversion.py` | `grace_posterior_maps.png` |
+| Fig. 6: covariance functions of the total load | `grace_inversion.py` | `grace_covariance_maps.png` |
+| Fig. 7: densities of the regional averages | `grace_inversion.py` | `grace_regional_pdfs.png` |
+| Tables 4 and 5: regional averages, degree one, prior sensitivity | `grace_inversion.py` | `grace_metrics.txt` |
+| Fig. 8: true model and joint posterior | `joint_inversion.py` | `posterior_maps_joint.png` |
+| Figs 9 and 10: covariance functions | `joint_inversion.py` | `covariance_comparison_Steric_North_Atlantic.png`, `covariance_comparison_Ice_WAIS.png` |
+| Fig. 11: barystatic and steric parts of GMSLR | `joint_inversion.py` | `gmslr_split_ellipses.png` |
+| Fig. 12: regional variances | `joint_inversion.py` | `regional_variance_dots.png` |
+| Tables 6 and 7: GMSLR and its parts, prior sensitivity | `joint_inversion.py` | `joint_metrics.txt` |
+| Table 8: gravity, truths not drawn from the prior | `grace_coverage.py` | `coverage_metrics.txt`, in `main/` and in the folders of `cases` |
+| Fig. 13: one load with its estimates | `grace_coverage.py` | `coverage_maps_2020-01.png` |
+| Table 9: joint inversion, truths not drawn from the prior | `joint_inversion.py` | `joint_mismatch.txt` |
+| Sections 3.5 and 5.2.1: the truncation | `truncation_check.py` | `truncation_metrics.txt` |
+| Tables B1 and B2: parameters of the noise and the priors | — | the arrays of `run_all.sh`; `prior_fit.txt` |
 
-Two options control the expensive parts and default to "off":
+Every script also writes `settings.txt`, with the options of the run and the versions of the
+libraries. The scripts write further figures that the paper does not use.
 
-- `--samples N` (bias scripts) draws `N` Monte Carlo samples to validate the analytical
-  error distributions against. Default `0`, i.e. analytical results only.
-- `--std-samples N` (inversion scripts) sets the number of samples behind the pointwise
-  posterior standard deviation maps, computed by randomise-then-optimise. Default `0`,
-  i.e. no standard deviation maps. `run_all.sh` uses `100` for the joint inversion,
-  or `10` under `FAST=1`.
+## Reproducibility
 
-For the inversions, `--map-all-cases` renders the spatial maps for all three inversions
-rather than the joint one only, and multiplies the mapping cost accordingly. The
-quantity-of-interest outputs always cover all three cases regardless.
+With `SEED` set, every random draw is taken from that seed: the synthetic truths, the noise,
+the samples behind the maps of standard deviation, and the sketches of the low-rank
+posteriors. Repeating the main experiments of the paper on the same machine, with the same
+seed, number of cores and library versions, gave metrics files identical to the first. On
+other hardware or with other versions, agreement to the last digit should not be expected.
+Timings and memory vary with the load of the machine. Without `SEED` each run takes a fresh
+draw.
 
-### Quick check: `FAST=1`
-
-`FAST=1` (equivalently `TEST=1`) runs everything at reduced resolution, so a full pass
-finishes in minutes rather than hours:
-
-```bash
-FAST=1 poetry run ./run_all.sh
-```
-
-It lowers four settings and announces itself on stdout, so a fast run cannot be mistaken
-for a paper run at a glance:
-
-| Setting | Paper | `FAST=1` |
-| --- | --- | --- |
-| `--lmax` | 256 | 64 |
-| `--obs-degree` | 100 | 32 |
-| `--spacing` | 1.0° | 8.0° |
-| `--std-samples` | 100 | 10 |
-
-This is for confirming that an installation works, or that a change has not broken
-anything, before committing to a full run. The results are qualitatively right but are
-**not** the published ones. For reference, the default set under `FAST=1` on a 16-core
-machine takes about 14 minutes end to end: 38 s for `grace_bias`, 16 s for
-`altimetry_bias`, 6 min 44 s for `grace_inversion` and 6 min 10 s for `joint_inversion`.
-Note that most of `grace_inversion`'s time goes on the estimator-kernel diagnostics behind
-`--prior-sensitivity`, which are not resolution-bound and so shrink less than the rest;
-drop `--all` for that script if you want a faster check still.
-
-Each of the four is individually overridable in either mode, so the resolution can be
-dialled to taste rather than simply toggled:
-
-```bash
-LMAX=128 poetry run ./run_all.sh              # degree 128 at otherwise-paper settings
-FAST=1 SPACING=2.0 poetry run ./run_all.sh    # fast, but with denser altimetry sampling
-FAST=1 STD_SAMPLES=0 poetry run ./run_all.sh  # fast, skipping the std maps entirely
-```
-
-The preconditioner truncation (`--surrogate-degree 32`) is the one cost `FAST=1` leaves
-alone; it affects iteration counts rather than the converged answer, and is cheap relative
-to the rest.
-
-Running a single script quickly is a matter of passing the same values directly, since
-there is no per-script fast flag:
-
-```bash
-poetry run python grace_inversion.py --lmax 64 --obs-degree 32 --all
-```
+Because the problems are linear and Gaussian, the posterior covariance does not depend on
+the data. Posterior variances, covariance functions, prior shares and the errors of the
+standard estimators under the prior are therefore the same for every draw of the truth; the
+draw changes the particular truth, its data, and the posterior expectation conditioned on
+them.
 
 ## Outputs
 
-Each script writes to its own directory alongside the scripts, created on first run.
-Nothing generated is tracked in git — these directories are ignored, so a clean checkout
-starts empty and every result comes from running the code.
-
-- `output_plots_grace_bias/`
-- `output_plots_altimetry_bias/`
-- `output_plots_grace_inversion/`
-- `output_plots_altimetry_inversion/`
-- `output_plots_joint_inversion/`
-
-Figures are PNG (600 dpi for the bias scripts, 300 dpi for the inversions). The three
-inversion scripts additionally write a `*_metrics.txt` file containing the numerical
-results quoted in the text: KL divergences against the prior, prior and posterior
-variances, percentage variance reductions, estimator-kernel error norms, and the
-mass-balance and ocean-constraint consistency checks. Progress, the prior/noise
-calibration report and the solved noise exponents are printed to stdout as each script
-runs.
-
-## Which script makes which figure
-
-Run with `run_all.sh` defaults (`--all` for the inversions, `--plot-maps` for the bias
-scripts, `--std-samples 100` for the joint inversion).
-
-| Paper figure | Script | Output file |
-| --- | --- | --- |
-| 1 — direct load and induced water load | `grace_bias.py` | `grace_bias_direct_load`, `grace_bias_induced_load` |
-| 2 — WMB regional-average error PDFs | `grace_bias.py` | `grace_bias_pdfs` |
-| 3 — synthetic altimetry observations | `altimetry_bias.py` | `bias_ice_thickness`, `bias_sterodynamic`, `bias_density`, `bias_geocentric_sl_map`, `bias_altimetry_data` |
-| 4 — GMSL averaging error PDFs | `altimetry_bias.py` | `bias_pdf` |
-| 5 — true load vs. estimates | `grace_inversion.py` | `grace_posterior_maps` |
-| 6 — prior/posterior covariance functions | `grace_inversion.py` | `grace_covariance_maps` |
-| 7 — regional load average PDFs | `grace_inversion.py` | `grace_regional_pdfs` |
-| 8 — degree-one recovery | `grace_inversion.py` | `grace_degree_1_corner` |
-| 9 — regional estimator kernels | `grace_inversion.py` | `estimator_kernels_regions_all` |
-| 10 — degree-one estimator kernels | `grace_inversion.py` | `estimator_kernels_deg1_all` |
-| 11 — relative estimator-kernel error | `grace_inversion.py` | `estimator_kernel_ratios` |
-| 12 — true state vs. joint posterior | `joint_inversion.py` | `posterior_maps_joint` |
-| 13 — sterodynamic covariances, North Atlantic | `joint_inversion.py` | `covariance_comparison_Sterodynamic_North_Atlantic` |
-| 14 — ice thickness covariances, WAIS | `joint_inversion.py` | `covariance_comparison_Ice_WAIS` |
-| 15 — GMSLR PDFs, all estimators | `joint_inversion.py` | `gmslr_pdf` |
-| 16 — barystatic/steric contours | `joint_inversion.py` | `gmslr_split_ellipses` |
-| 17 — Tasman Sea corner plot | `joint_inversion.py` | `regional_corner_joint` |
-| 18 — SSLC/DMSLC/BMSLC marginal variances | `joint_inversion.py` | `regional_variance_dots` |
-
-Figures 9–11 come from the estimator-kernel diagnostics behind `--prior-sensitivity`,
-which bound the sensitivity of the posterior to the choice of prior (Section 4.3). The
-joint inversion also emits the per-case variants not shown in the paper
-(`posterior_maps_altimetry`, `regional_corner_grace`, the individual
-`gmslr_split_corner_*` plots, and so on).
-
-The four target regions in the GRACE experiments are the southern Greenland basin, the
-West Antarctic Ice Sheet, the Gulf of Mexico and the Ganges-Brahmaputra-Meghna basin; the
-joint inversion analyses the Tasman Sea.
+Each script writes to `output_plots_<script>/` beside the scripts, created on first run and
+overwritten by the next. Nothing generated is tracked in git. `server_runs.sh` copies each
+run's outputs, with its log, into a folder of `RESULTS`, so that the cases do not overwrite
+one another.
 
 ## Computational cost
 
-All published results were produced on a single laptop. As set out in the paper, the
-basic operations — a posterior expectation, one action of the posterior covariance, one
-posterior sample — each take on the order of a few minutes at degree 256. The expensive
-outputs are those built from many such operations: the pointwise standard deviation maps
-(`--std-samples`) and the covariance maps. These take several hours in serial but consist
-of independent tasks, so they parallelise trivially, with run time falling roughly in
-proportion to the number of cores.
+On 32 cores of the server named above, at degree 383:
 
-Practical notes:
+| Run | Time |
+| --- | --- |
+| `grace_bias.py` | about 25 min |
+| `altimetry_bias.py` | 1 to 2 min |
+| `grace_inversion.py` | 30 to 55 min, of which 10 to 13 are the assembly of the gravity block |
+| `grace_coverage.py` | about 40 min |
+| `joint_inversion.py`, with the test on thirteen truths | about 1 hour |
+| the low-rank posteriors (ranks 3000 and 12,000) | about 2.5 hours |
 
-- `--lmax` dominates cost. `FAST=1` (above) packages a sensible reduced-resolution set and
-  is the quickest way to check that a change has not broken anything.
-- Set `MAX_JOBS` and `N_THREADS` so that their product does not exceed your core count;
-  `run_all.sh` does this by default. Oversubscribing the BLAS threads within parallel
-  workers is the usual cause of a slow run.
-- Memory scales with `--lmax` and with the number of concurrent workers. If a run is
-  killed, lower `MAX_JOBS` before lowering `--lmax`.
-- `--surrogate-degree` (altimetry and joint) sets the truncation of the preconditioner,
-  not of the model or the data. It trades preconditioner setup cost against the number of
-  iterations, and does not affect the converged answer.
+A solution of the central linear system takes about two seconds for the gravity data and
+about fifteen for the joint problem, once the preconditioner is built. The unit of cost is a
+solution of the sea-level equation, about a second on one core, and the tasks of every script
+are independent of one another, so that the times fall roughly in proportion to the number of
+cores. Memory grows with `LMAX` and with the number of workers: if a run is killed, lower
+`MAX_JOBS` before lowering `LMAX`. The altimetry solution at 0.25° spacing, the largest
+calculation, takes some 55 GB.
 
 ## Related software
 
-The methods are implemented in two open-source libraries, both of which are also archived
-on Zenodo:
+The methods are implemented in two open-source libraries, both archived on Zenodo:
 
-- [`pyslfp`](https://github.com/da380/pyslfp) — elastic sea-level fingerprints:
-  the sea-level equation, loading Love numbers, and the forward operators
-  ([10.5281/zenodo.21998239](https://doi.org/10.5281/zenodo.21998239)).
-- [`pygeoinf`](https://github.com/da380/pygeoinf) — geophysical inference: Hilbert
-  spaces, Gaussian measures, matrix-free linear operators and Bayesian inversion
-  ([10.5281/zenodo.22010631](https://doi.org/10.5281/zenodo.22010631)).
+- [`pyslfp`](https://github.com/da380/pyslfp): the sea-level equation and its adjoint,
+  loading Love numbers, and the forward operators.
+- [`pygeoinf`](https://github.com/da380/pygeoinf): Hilbert spaces, Gaussian measures,
+  matrix-free linear operators and Bayesian inversion.
 
-The scripts here are thin: they assemble operators and measures from those two libraries,
-run the inversion, and plot. Anything that looks like general machinery almost certainly
-lives upstream.
+What is general lives in those libraries. The scripts here assemble the model, the priors,
+the noise and the preconditioners of the paper from them, run the experiments, and plot.

@@ -1,417 +1,418 @@
 """
-WMB Method Bias Evaluation
-==========================
+The error of the WMB estimate of regional mass change (Heathcote et al., 2026).
 
-This script quantifies the systematic bias introduced by the Wahr, Molenaar, & Bryan (1998)
-(WMB) method when estimating regional surface mass changes from satellite gravimetry
-(e.g., GRACE / GRACE-FO).
+The model is one field, the direct surface mass load zeta. Its prior and
+the noise are those of `grace_inversion.py` (`common.grace_experiment`):
+with --load-prior model, the image under the load operator of the prior of
+the fields of the ocean experiments, and with --coefficient-errors the
+formal error covariance of GRACE's coefficients; or the Sobolev prior and
+noise field of the submitted paper. The quantities of interest are the
+averages over the GRACE regions
+(`common.GRACE_REGIONS`) of the total load: zeta plus the ocean load
+rho_w C xi that it induces through the sea level equation. The WMB method
+(Wahr, Molenaar and Bryan, 1998) estimates them from GRACE's potential
+coefficients, degrees 2 to --obs-degree, by inverting each degree through the
+elastic load Love numbers. It ignores the induced ocean load and the degrees
+GRACE does not see, and reports as its error only the propagated data noise.
 
-The WMB method isolates surface mass anomalies by applying a purely spectral scaling
-(via load Love numbers) to observed gravitational potential coefficients. However, this
-approach inherently neglects gravitational self-attraction and loading (SAL) effects—most
-notably the induced redistribution of water mass across the global ocean (governed by the
-sea-level equation).
+The error is the estimate less the true average, (C A - B) zeta + C e, with
+A the forward operator, B the true averages, C WMB's averaging of the data
+and e the data noise. It is linear in the pair (zeta, e), so its law is the
+push-forward of the product of the prior and the noise, computed exactly.
+The script compares, region by region, the actual error with the nominal
+one, C e alone. The actual error has zero mean unless the prior is shifted
+(--prior-shift).
+
+Outputs, in output_plots_grace_bias/ at 600 dpi:
+
+- grace_bias_pdfs.png: per region, the densities of the actual and the
+  nominal error in mm of equivalent water thickness (EWT), with a second axis
+  in units of the true average's prior standard deviation. With --samples, a
+  histogram of Monte Carlo errors checks the actual error's density.
+- With --plot-maps, grace_bias_direct_load.png and grace_bias_induced_load.png:
+  a prior sample of the direct load, and the ocean load it induces, with the
+  region boundaries.
+
+The defaults are the paper's resolution, which runs for a long time;
+`FAST=1 ./run_all.sh grace_bias` runs at lmax 64 and observation degree 32.
 """
 
 import argparse
-import os
-import numpy as np
 
 import matplotlib
 
 matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
+import numpy as np
 
 import pygeoinf as inf
-import grace_utils as utils
 
-from pyslfp import create_map_figure, plot
-from pyslfp.linear_operators import (
-    WMBMethod,
-    grace_observation_operator,
-    sea_level_change_to_load_operator,
-)
+import common
+from figures import error_density, field_map, ice_sheet_maps, map_panels, peak
+
+OUTPUT_DIR = "output_plots_grace_bias"
 
 
-def parse_arguments():
-    """Parses command-line arguments to configure the WMB bias evaluation."""
+def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Calculate WMB method bias using analytical Gaussian measures."
+        description="The error of the WMB regional averages of the total load."
     )
+    common.add_grace_arguments(parser)
+    # The averages are over the regions themselves, their masks unsmoothed
+    # (--smoothing-scale-km smooths them), and WMB's estimate of them is
+    # made as it is in practice (`common.wmb_estimator`).
+    parser.set_defaults(smoothing_scale_km=0.0)
+    common.add_wmb_arguments(parser)
+    common.add_parallel_arguments(parser)
     parser.add_argument(
         "--samples",
         type=int,
         default=0,
-        help="Number of Monte Carlo samples to draw for validating analytical error distributions.",
+        help="Monte Carlo samples to check the analytic error densities.",
     )
     parser.add_argument(
         "--plot-maps",
         action="store_true",
-        help="Plot an example of the direct load and the induced water load with region boxes.",
+        help="Plot a prior sample of the direct load and the load it induces.",
     )
     parser.add_argument(
-        "--lmax",
-        type=int,
-        default=256,
-        help="Maximum spherical harmonic degree for the Earth model.",
-    )
-    parser.add_argument(
-        "--obs-degree",
-        type=int,
-        default=100,
-        help="Maximum spherical harmonic degree of the GRACE observations.",
-    )
-    parser.add_argument(
-        "--load-order",
-        type=float,
-        default=2.0,
-        help="Sobolev space order for the load.",
-    )
-    parser.add_argument(
-        "--load-scale-km",
-        type=float,
-        default=500.0,
-        help="Length scale (in km) defining the load space.",
-    )
-    parser.add_argument(
-        "--smoothing-scale-km",
-        type=float,
-        default=None,
-        help="Scale (in km) for spatial smoothing. Defaults to --load-scale-km.",
-    )
-    parser.add_argument(
-        "--direct-scale-km",
-        type=float,
-        default=250.0,
-        help="Correlation length scale (in km) for the prior.",
-    )
-    parser.add_argument(
-        "--direct-std-m",
-        type=float,
-        default=0.01,
-        help="Pointwise standard deviation (in m EWT) for the prior.",
-    )
-    parser.add_argument(
-        "--prior-order",
-        type=float,
-        default=3.0,
-        help=("Spectral order for --prior-kernel sobolev (must be > 1). "),
-    )
-    parser.add_argument(
-        "--prior-shift",
-        type=float,
-        default=0.0,
-        help="Shift the prior expectation by drawing a sample and multiplying by this factor.",
-    )
-    parser.add_argument(
-        "--noise-scale-factor",
-        type=float,
-        default=0.5,
-        help=("Noise correlation scale as a factor of --direct-scale-km."),
-    )
-    parser.add_argument(
-        "--snr-low-degree",
-        type=float,
-        default=10.0,
-        help=(
-            "Amplitude signal-to-noise ratio of the per-coefficient "
-            "spectra at --snr-reference-degree; together with "
-            "--snr-crossover-degree this solves the noise exponent and "
-            "amplitude in closed form."
-        ),
-    )
-    parser.add_argument(
-        "--snr-reference-degree",
-        type=float,
-        default=2.0,
-        help="Degree at which --snr-low-degree is imposed.",
-    )
-    parser.add_argument(
-        "--snr-crossover-degree",
-        type=float,
-        default=64,
-        help=(
-            "Degree at which the per-coefficient noise and signal "
-            "variances are equal."
-        ),
-    )
-    parser.add_argument(
-        "--remove-degree-1",
+        "--wmb-study",
         action="store_true",
-        help="Remove degree 1 components from the prior measure.",
+        help="Tables of WMB's error under the prior (grace_bias_wmb_study.txt): "
+        "for each DDK filter and the Gaussian one; with degree one supplied; "
+        "and split into what remains without the sea level equation and what "
+        "the equation adds.",
+    )
+    return parser.parse_args()
+
+
+def wmb_study(physics, prior, noise_matrix, names, args) -> str:
+    """
+    WMB's error in the regional averages of the total load under the
+    prior, in mm EWT, three ways. No solve of the normal equations is
+    needed: an error is a linear function of the model and the noise.
+
+    1. For each filter: the propagated noise, the rest (the error on
+       noise-free data, called leakage here) and the whole.
+    2. With degree one supplied: the same, the targets being the averages
+       of the total load less its degree-one part, as if those three
+       coefficients, which the data do not hold, were known exactly. The
+       estimator is that of 1, whose rescaling makes the whole average of
+       a load uniform over the region right from data of degree two and
+       above, and so already allows for the degree one of such a load.
+    2b. The same with the rescaling set for the case: right for the
+       average less its degree-one part of a load uniform over the region,
+       which is what someone who supplied degree one would use.
+    3. The part of the sea level equation: the error on noise-free data of
+       the same estimator in a world without the equation (the potential of
+       the direct load through the load Love numbers, the target the
+       average of the direct load), and the remainder, which is what the
+       induced ocean load and the rest of the response add; with the
+       correlation of that remainder with the true average.
+    """
+    state, load_space, scale_mm = physics.state, physics.load_space, physics.scale_mm
+    masks = common.grace_region_masks(state)
+    average = scale_mm * common.averaging_operator(state, load_space, masks)
+    data_space = common.grace_forward_operator(physics, args).codomain
+    total_load = common.total_load_operator(physics)
+    direct_load = common.direct_load_operator(physics)
+    jobs = common.jobs(args, len(names))
+
+    # The masks less their degree-one parts: the average of a field less its
+    # degree-one part is the L2 product with these.
+    flat = common.underlying_space(load_space)
+
+    def less_degree_one(mask):
+        components = flat.to_components(mask)
+        low = np.zeros_like(components)
+        low[1:4] = components[1:4]
+        return mask - flat.from_components(low)
+
+    areas = [state.model.integrate(mask) for mask in masks]
+    less_one = scale_mm * inf.LinearOperator.from_matrix(
+        inf.EuclideanSpace(len(masks)),
+        inf.EuclideanSpace(len(masks)),
+        np.diag(1.0 / np.array(areas)),
+        form="components",
+    ) @ load_space.l2_products_operator([less_degree_one(m) for m in masks])
+
+    # The factor by which the average of a load uniform over a region falls
+    # when its degree-one part is taken away: the rescaling of 2b is that of
+    # 1 times this.
+    less_one_factors = np.array(
+        [less_one(mask)[i] / average(mask)[i] for i, mask in enumerate(masks)]
     )
 
-    # --- Parallelisation ---
-    parser.add_argument(
-        "--parallel",
-        action="store_true",
-        help="Enable process-level parallelism at the supported call sites.",
-    )
-    parser.add_argument(
-        "--max-jobs",
-        type=int,
-        default=os.cpu_count() or 1,
-        help=(
-            "Cap on the number of worker processes when --parallel is "
-            "set; call sites with fewer independent tasks use fewer. "
-            "Ignored without --parallel."
-        ),
-    )
+    def estimator(filter_name, level=5, factors=None):
+        options = argparse.Namespace(**vars(args))
+        options.wmb_filter, options.wmb_ddk_level = filter_name, level
+        options.wmb_degree = None
+        _, matrix, _ = common.wmb_estimator(
+            state, load_space, options, average=average, sharp_masks=masks,
+            scale=scale_mm,
+        )
+        if factors is not None and args.wmb_rescale:
+            matrix = matrix * factors[:, None]
+        return matrix, inf.LinearOperator.from_matrix(
+            data_space, average.codomain, matrix, form="components"
+        )
 
-    args = parser.parse_args()
-    return args
+    def stds(target, wmb_average, matrix):
+        leakage = common.variances(
+            common.dense(
+                prior,
+                common.wmb_error_operator(physics, target, wmb_average, args),
+                n_jobs=jobs,
+            )
+        )
+        noise = np.einsum("ij,jk,ik->i", matrix, noise_matrix, matrix)
+        return np.sqrt(noise), np.sqrt(leakage), np.sqrt(noise + leakage)
+
+    width = 28 + 3 * 12 * len(names)
+    head = f"{'':<28}" + "".join(f"{n[:34]:>36}" for n in names) + "\n"
+    head += f"{'':<28}" + "".join(
+        f"{'noise':>12}{'leakage':>12}{'whole':>12}" for _ in names
+    )
+    text = (
+        "WMB's error in the regional averages of the total load under the prior "
+        "(mm EWT)\n" + "=" * width + "\n"
+    )
+    variants = [("gaussian", 5, f"Gaussian, {args.wmb_radius_km:.0f} km, to 60")]
+    variants += [("ddk", level, f"DDK{level}") for level in range(1, 9)]
+    for title, target, factors in (
+        ("1. By filter", average, None),
+        ("2. By filter, degree one supplied", less_one, None),
+        (
+            "2b. By filter, degree one supplied, the rescaling set for it "
+            "(that of 1 times "
+            + ", ".join(f"{factor:.4f}" for factor in less_one_factors)
+            + ")",
+            less_one,
+            less_one_factors,
+        ),
+    ):
+        text += f"\n{title}\n{head}\n" + "-" * width + "\n"
+        for filter_name, level, label in variants:
+            try:
+                matrix, wmb_average = estimator(filter_name, level, factors)
+            except (FileNotFoundError, OSError, ValueError) as problem:
+                text += f"{label:<28} not available ({problem})\n"
+                continue
+            row = np.column_stack(stds(target, wmb_average, matrix)).ravel()
+            text += f"{label:<28}" + "".join(f"{v:>12.3f}" for v in row) + "\n"
+
+    # The part of the sea level equation, for the filter of the run.
+    matrix, wmb_average = estimator(args.wmb_filter, args.wmb_ddk_level)
+    whole = common.wmb_error_operator(physics, average, wmb_average, args)
+    to_data = common.wmb_method(state, args).load_to_potential_coefficient_operator(
+        load_space
+    )
+    without = (wmb_average @ to_data - average) @ direct_load
+    truth = average @ total_load
+    count = len(names)
+    covariance = common.covariance_matrix(
+        common.dense(
+            prior, inf.ColumnLinearOperator([whole, without, truth]), n_jobs=jobs
+        )
+    )
+    blocks = covariance.reshape(3, count, 3, count)
+    text += (
+        f"\n3. The part of the sea level equation in the leakage "
+        f"({args.wmb_filter.upper()}"
+        + (f"{args.wmb_ddk_level}" if args.wmb_filter == "ddk" else "")
+        + ")\n"
+        f"{'':<28}{'whole':>12}{'without':>12}{'remainder':>12}"
+        f"{'true std':>12}{'corr. of remainder with truth':>34}\n" + "-" * 110 + "\n"
+    )
+    for i, name in enumerate(names):
+        var_whole, var_without = blocks[0, i, 0, i], blocks[1, i, 1, i]
+        var_rest = var_whole + var_without - 2.0 * blocks[0, i, 1, i]
+        var_truth = blocks[2, i, 2, i]
+        cov = blocks[0, i, 2, i] - blocks[1, i, 2, i]
+        text += (
+            f"{name:<28}{np.sqrt(var_whole):>12.3f}{np.sqrt(var_without):>12.3f}"
+            f"{np.sqrt(var_rest):>12.3f}{np.sqrt(var_truth):>12.3f}"
+            f"{cov / np.sqrt(var_rest * var_truth):>34.3f}\n"
+        )
+    return text
+
+
+def plot_error_densities(
+    names, means, stds, nominal_stds, true_stds, /, *, samples=None
+):
+    """Per region, the actual error against the nominal error; the top axis
+    divides the error by the true average's standard deviation."""
+    nrows = int(np.ceil(len(names) / 2))
+    fig, axes = plt.subplots(
+        nrows=nrows, ncols=2, figsize=(14, 5 * nrows), layout="constrained"
+    )
+    axes = axes.flatten()
+    for i, name in enumerate(names):
+        ax = axes[i]
+        error_density(
+            ax,
+            means[i],
+            stds[i],
+            nominal_stds[i],
+            true_stds[i],
+            samples=None if samples is None else samples[:, i],
+        )
+        ax.set_title(name, fontsize=14)
+        ax.set_xlabel("Error (mm EWT)", fontsize=12)
+        if i % 2 == 0:
+            ax.set_ylabel("Probability density", fontsize=12)
+        if i == 1:
+            ax.legend(loc="best", fontsize=9)
+    for ax in axes[len(names) :]:
+        ax.set_visible(False)
+    return fig
 
 
 def main():
     args = parse_arguments()
-    if args.smoothing_scale_km is None:
-        args.smoothing_scale_km = args.load_scale_km
+    rng = common.configure(args)
+    common.start_run(OUTPUT_DIR, args)
 
-    # Setup directory to save plots
-    output_dir = "output_plots_grace_bias"
-    os.makedirs(output_dir, exist_ok=True)
-    figures_to_save = {}
+    physics, _, prior, noise, noise_matrix, _ = common.grace_experiment(args, rng)
+    state, load_space, scale_mm = physics.state, physics.load_space, physics.scale_mm
+    names, average = common.regional_averaging(physics, args)
 
-    state, load_space, response_space, fp_op, scale_mm = utils.build_physics_components(
-        args.lmax, args.load_order, args.load_scale_km
-    )
-
-    state = fp_op.state
-    model = fp_op.model
-
-    _, cond_prior, noise, _, _ = utils.build_measures(
+    total_load = common.total_load_operator(physics)
+    true_average = average @ total_load
+    _, wmb_matrix, wmb_description = common.wmb_estimator(
         state,
         load_space,
-        args.direct_scale_km,
-        args.direct_std_m,
-        args.noise_scale_factor,
-        remove_degree_1=args.remove_degree_1,
-        prior_shift=args.prior_shift,
-        prior_order=args.prior_order,
-        snr_crossover_degree=args.snr_crossover_degree,
-        snr_low_degree=args.snr_low_degree,
-        snr_reference_degree=args.snr_reference_degree,
-        obs_degree=args.obs_degree,
+        args,
+        average=average,
+        sharp_masks=common.grace_region_masks(state),
     )
-
-    wmb = WMBMethod(model, args.obs_degree)
-
-    region_names, avg_op, _, regions_dict = utils.get_regional_averaging(
-        state, load_space, smoothing_scale_km=args.smoothing_scale_km
+    wmb_average = inf.LinearOperator.from_matrix(
+        noise.domain, average.codomain, wmb_matrix, form="components"
     )
+    print(wmb_description)
 
-    wmb_avg_op = avg_op @ wmb.potential_coefficient_to_load_operator(load_space)
-
-    data_err = wmb.load_measure_to_observation_measure(noise)
-    data_space = data_err.domain
-
-    sea_level_proj = response_space.subspace_projection(0)
-
-    sle_to_load = sea_level_change_to_load_operator(
-        state, sea_level_proj.codomain, load_space
-    )
-
-    # ------------------ OPTION: PLOT EXAMPLE LOADS ------------------
+    figures = {}
     if args.plot_maps:
-        print("Plotting example direct and induced loads...")
-
-        sample_direct = cond_prior.sample()
-        sample_induced = (sle_to_load @ sea_level_proj @ fp_op)(sample_direct)
-
-        fig1, ax1 = create_map_figure(figsize=(12, 6))
-        _, im1 = plot(
-            sample_direct * scale_mm,
-            ax=ax1,
-            cmap="seismic",
-            symmetric=True,
+        print("Plotting a prior sample of the direct load and the load it induces...")
+        sample = prior.sample(rng=rng)
+        direct = common.direct_load_operator(physics)(sample)
+        induced = total_load(sample) - direct
+        modulation = (
+            common.ice_modulation(common.ocean_physics(args), args)
+            if args.load_prior == "model"
+            else None
         )
-
-        im1.colorbar.set_label("Direct Load (mm EWT)", fontsize=16)
-        im1.colorbar.ax.tick_params(labelsize=14)
-
-        ax1.gridliner.xlabel_style = {"size": 12, "color": "black"}
-        ax1.gridliner.ylabel_style = {"size": 12, "color": "black"}
-
-        ax1.text(
-            0.02,
-            0.98,
-            "(a)",
-            transform=ax1.transAxes,
-            fontsize=16,
-            fontweight="bold",
-            va="top",
-            ha="left",
-            bbox=dict(facecolor="white", alpha=0.8, edgecolor="none", pad=3.0),
-            zorder=10,
-        )
-
-        utils.draw_region_boundaries(state, ax1, regions_dict)
-        figures_to_save["grace_bias_direct_load"] = fig1
-
-        fig2, ax2 = create_map_figure(figsize=(12, 6))
-        _, im2 = plot(
-            sample_induced * scale_mm,
-            ax=ax2,
-            cmap="seismic",
-            symmetric=True,
-        )
-
-        im2.colorbar.set_label("Induced Load  (mm EWT)", fontsize=16)
-        im2.colorbar.ax.tick_params(labelsize=14)
-
-        ax2.gridliner.xlabel_style = {"size": 12, "color": "black"}
-        ax2.gridliner.ylabel_style = {"size": 12, "color": "black"}
-
-        utils.draw_region_boundaries(state, ax2, regions_dict)
-
-        ax2.text(
-            0.02,
-            0.98,
-            "(b)",
-            transform=ax2.transAxes,
-            fontsize=16,
-            fontweight="bold",
-            va="top",
-            ha="left",
-            bbox=dict(facecolor="white", alpha=0.8, edgecolor="none", pad=3.0),
-            zorder=10,
-        )
-
-        figures_to_save["grace_bias_induced_load"] = fig2
-
-    # ------------------ CORE BIAS EVALUATION ------------------
-    op1 = inf.BlockLinearOperator(
-        [
-            [load_space.identity_operator(), data_space.zero_operator(load_space)],
-            [fp_op, data_space.zero_operator(response_space)],
-            [load_space.zero_operator(data_space), data_space.identity_operator()],
-        ]
-    )
-    op2 = inf.BlockLinearOperator(
-        [
-            [
-                load_space.identity_operator(),
-                sle_to_load @ sea_level_proj,
-                data_space.zero_operator(load_space),
-            ],
-            [
-                load_space.zero_operator(data_space),
-                grace_observation_operator(response_space, args.obs_degree),
-                data_space.identity_operator(),
-            ],
-        ]
-    )
-
-    avgs_space = avg_op.codomain
-    true_op = (
-        inf.RowLinearOperator([avg_op, data_space.zero_operator(avgs_space)])
-        @ op2
-        @ op1
-    )
-    err_op = inf.RowLinearOperator([avg_op, -1 * wmb_avg_op]) @ op2 @ op1
-
-    joint_meas = inf.GaussianMeasure.from_direct_sum([cond_prior, data_err])
-    true_meas = joint_meas.affine_mapping(operator=true_op)
-    err_meas = joint_meas.affine_mapping(operator=err_op)
-
-    true_stds = np.sqrt(np.diag(true_meas.covariance.matrix(dense=True))) * scale_mm
-    err_stds = np.sqrt(np.diag(err_meas.covariance.matrix(dense=True))) * scale_mm
-    err_means = err_meas.expectation * scale_mm
-
-    wmb_noise_meas = data_err.affine_mapping(operator=wmb_avg_op)
-    wmb_stds = np.sqrt(np.diag(wmb_noise_meas.covariance.matrix(dense=True))) * scale_mm
-
-    if args.samples > 0:
-        print(f"Drawing {args.samples} MC samples...")
-        joint_samples_list = joint_meas.samples(
-            args.samples, parallel=args.parallel, n_jobs=args.max_jobs
-        )
-        err_samples = np.zeros((args.samples, len(region_names)))
-        for idx, sample in enumerate(joint_samples_list):
-            err_samples[idx, :] = err_op(sample) * scale_mm
-
-    print("Plotting Bias PDFs...")
-
-    def gaussian_pdf(x, mean, std):
-        return (1.0 / (std * np.sqrt(2 * np.pi))) * np.exp(
-            -0.5 * ((x - mean) / std) ** 2
-        )
-
-    def make_forward(std_val):
-        return lambda x: x / std_val
-
-    def make_inverse(std_val):
-        return lambda x: x * std_val
-
-    nrows = int(np.ceil(len(region_names) / 2))
-    fig_pdf, axes = plt.subplots(
-        nrows=nrows, ncols=2, figsize=(14, 5 * nrows), layout="constrained"
-    )
-    for i, region in enumerate(region_names):
-        ax = axes.flatten()[i]
-        mu, std = err_means[i], err_stds[i]
-
-        norm_std = true_stds[i]
-        norm_label = r"Error Standardised by True Signal $\sigma$"
-
-        if args.samples > 0:
-            ax.hist(
-                err_samples[:, i],
-                bins=50,
-                alpha=0.3,
-                color="red",
-                density=True,
-                label="MC Samples",
+        if modulation is not None:
+            # The ice prior's std as a load, over the grounded ice of the two
+            # ice sheets on the model's grid, which is where the ice loads,
+            # beside the draw there.
+            weight, _ = modulation
+            sheets = state.ice_sheet_projection(value=0.0, exclude_ice_shelves=True)
+            ice_std = weight * sheets * args.ice_std_mm
+            draw = direct * sheets * scale_mm
+            inside = sheets.data > 0.5
+            limit = float(np.percentile(np.abs(draw.data[inside]), 99.5))
+            figures["grace_bias_ice_prior.png"] = ice_sheet_maps(
+                [
+                    (
+                        ice_std,
+                        "Prior standard deviation",
+                        "Ice load (mm EWT)",
+                        {
+                            "vmin": 0.0,
+                            "vmax": float(ice_std.data.max()),
+                            "cmap": "Blues",
+                        },
+                    ),
+                    (
+                        draw,
+                        "One sample from the prior",
+                        "Ice load (mm EWT)",
+                        {"vmin": -limit, "vmax": limit, "cmap": "seismic"},
+                    ),
+                ]
             )
-
-        plot_min = mu - 4 * std
-        plot_max = mu + 4 * std
-        x_vals = np.linspace(plot_min, plot_max, 300)
-
-        ax.plot(
-            x_vals,
-            gaussian_pdf(x_vals, mu, std),
-            "r-",
-            linewidth=2,
-            label=r"Actual error",
+        loads = [
+            ("direct", direct * scale_mm, "Direct load (mm EWT)", "(a)"),
+            ("induced", induced * scale_mm, "Induced load (mm EWT)", "(b)"),
+        ]
+        for name, field, label, panel in loads:
+            figures[f"grace_bias_{name}_load.png"] = field_map(
+                field,
+                label,
+                panel,
+                state=state,
+                regions=common.GRACE_REGIONS,
+            )
+        # The two as one figure, one above the other, the regions named once.
+        figures["grace_bias_loads.png"] = map_panels(
+            [
+                (
+                    field,
+                    None,
+                    label,
+                    {"vmin": -peak(field), "vmax": peak(field), "cmap": "seismic"},
+                )
+                for _, field, label, _ in loads
+            ],
+            ncols=1,
+            fraction=0.75,
+            letters=True,
+            state=state,
+            regions=common.GRACE_REGIONS,
+            legend_columns=2,
         )
 
-        ax.plot(
-            x_vals,
-            gaussian_pdf(x_vals, 0, wmb_stds[i]),
-            "b-",
-            linewidth=2,
-            label=r"Nominal error (noise only)",
+    # WMB's error as a function of (zeta, e): WMB applied to the data,
+    # GRACE's coefficients of the response plus the noise, less the true
+    # average. The part acting on zeta reads the data and the induced load
+    # from one solution of the sea level equation.
+    error = inf.RowLinearOperator(
+        [
+            common.wmb_error_operator(physics, average, wmb_average, args),
+            wmb_average,
+        ]
+    )
+    joint = inf.GaussianMeasure.from_product([prior, noise])
+
+    print("Computing the error distributions...")
+    true_stds = common.standard_deviations(common.dense(prior, true_average)) * scale_mm
+    errors = common.dense(joint, error)
+    error_means = errors.expectation * scale_mm
+    error_stds = common.standard_deviations(errors) * scale_mm
+    nominal_stds = (
+        common.standard_deviations(common.dense(noise, wmb_average)) * scale_mm
+    )
+
+    error_samples = None
+    if args.samples > 0:
+        print(f"Drawing {args.samples} Monte Carlo samples...")
+        draws = joint.samples(args.samples, rng=rng, n_jobs=common.jobs(args))
+        error_samples = np.array([error(draw) for draw in draws]) * scale_mm
+
+    print("Regional averages of the total load, in mm EWT (error = WMB less true):")
+    for i, name in enumerate(names):
+        line = (
+            f"  {name:<26} true std {true_stds[i]:6.3f}, WMB error mean "
+            f"{error_means[i]:+6.3f}, std {error_stds[i]:6.3f} (nominal "
+            f"{nominal_stds[i]:6.3f})"
         )
+        if error_samples is not None:
+            line += f"; Monte Carlo error std {np.std(error_samples[:, i]):6.3f}"
+        print(line)
 
-        ax.set_title(region, fontsize=14)
-        ax.set_xlabel("Error (mm)", fontsize=12)
-        ax.axvline(0, color="black", linestyle="--", linewidth=1.5)
-        ax.grid(True, linestyle=":", alpha=0.6)
+    if args.wmb_study and noise_matrix is not None:
+        print("WMB's error under the prior, by filter and by cause...")
+        text = wmb_study(physics, prior, noise_matrix, names, args)
+        with open(f"{OUTPUT_DIR}/grace_bias_wmb_study.txt", "w") as file:
+            file.write(text)
+        print(text)
 
-        if i == 1:
-            ax.legend(loc="best", fontsize=9)
-
-        sec_ax = ax.secondary_xaxis(
-            "top", functions=(make_forward(norm_std), make_inverse(norm_std))
-        )
-        sec_ax.set_xlabel(norm_label, fontsize=10, color="darkgreen")
-        sec_ax.tick_params(axis="x", colors="darkgreen")
-
-    for j in range(i + 1, len(axes.flatten())):
-        axes.flatten()[j].set_visible(False)
-
-    figures_to_save["grace_bias_pdfs"] = fig_pdf
-
-    # ------------------ SAVE ALL FIGURES ------------------
-    if figures_to_save:
-        print(f"\nSaving {len(figures_to_save)} plots to '{output_dir}/'...")
-        for name, fig_obj in figures_to_save.items():
-            filepath = os.path.join(output_dir, f"{name}.png")
-            fig_obj.savefig(filepath, dpi=600, bbox_inches="tight")
-            print(f"  Saved: {filepath}")
-            plt.close(fig_obj)
+    figures["grace_bias_pdfs.png"] = plot_error_densities(
+        names, error_means, error_stds, nominal_stds, true_stds, samples=error_samples
+    )
+    common.save_figures(figures, OUTPUT_DIR, dpi=600)
 
 
 if __name__ == "__main__":

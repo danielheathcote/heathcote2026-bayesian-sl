@@ -1,881 +1,649 @@
-"""Bayesian GRACE Inversion
-========================
+"""
+A Bayesian inversion of synthetic GRACE data, compared with the WMB method
+(Heathcote et al., 2026).
 
-This script performs a Bayesian inversion of synthetic GRACE gravimetry data
-to estimate the causative surface mass load. It highlights the differences
-between the exact elastic Sea Level Equation response and the purely spectral
-WMB approximation, particularly focusing on how these differences impact
-inversion results and preconditioning.
+The model is one field, the direct surface mass load zeta, which is not
+divided into its causes. The data are GRACE's coefficients, degrees 2 to
+--obs-degree, of the potential change of the sea level equation's response
+to zeta, a response that includes the ocean load zeta induces. One load and
+one dataset are drawn from the prior and the noise, and the posterior is
+solved by conjugate gradients in the data space.
+
+The prior, noise and preconditioner come in two forms
+(`common.grace_experiment`):
+
+- --load-prior model with --coefficient-errors, which `run_all.sh` passes.
+  The prior of zeta is the image, under the load operator, of the prior of
+  the fields of the ocean experiments (the ice, the land water, the
+  sterodynamic sea level and the ocean density), and the true load is that
+  of a sample of those fields. The noise is the formal error covariance of
+  the coefficients of ITSG-Grace2018 for a difference of annual means, a
+  full matrix. The normal matrix is assembled and factorised
+  (`common.exact_preconditioner`), so each solve takes an iteration or two.
+- --load-prior sobolev, the submitted paper's. The prior is a Sobolev
+  measure on H^2. The noise is a spatial Sobolev field taken to the
+  coefficients by WMB's spectral map, its spectrum solved so that the
+  signal-to-noise ratio is --snr-low-degree at --snr-reference-degree and
+  one at --snr-crossover-degree; the preconditioner is WMB's diagonal
+  approximation of the normal operator. --coefficient-errors may replace
+  that noise here too.
+
+The solves for the posterior expectation stop at a relative residual of 0.01
+times the ratio of the noise's pointwise standard deviation to the signal's.
+Everything computed from the posterior covariance (the densities and tables
+of the quantities of interest, the prior-sensitivity tables and the
+covariance maps) goes through solves at --qoi-rtol instead, with the same
+preconditioner: a posterior variance is the prior variance less a correction
+computed through the solves, so its relative error is about the tolerance
+divided by the ratio of the posterior variance to the prior, and the data
+reduce some variances by over 90 per cent (`common.solve_posterior`).
+
+The WMB method (Wahr, Molenaar and Bryan, 1998) inverts the coefficients
+degree by degree through the elastic load Love numbers, ignoring the induced
+ocean load and the degrees GRACE does not see. The two are compared on the
+averages over the GRACE regions (`common.GRACE_REGIONS`) of the total load,
+zeta plus the ocean load rho_w C xi it induces, and, for the Bayesian
+estimate alone, on the coefficients of zeta at --target-degree (degree 1 by
+default, which GRACE does not observe).
+
+Outputs, in output_plots_grace_inversion/ at 300 dpi (--all selects every
+option):
+
+- --plot-pdfs: grace_regional_pdfs.png, per region the posterior and WMB's
+  estimate with its noise-only error, against the true value; a table of the
+  KL divergence and variance reduction per region.
+- --plot-target-degree: grace_degree_{l}_corner.png, the posterior of the
+  degree-l coefficients; a table of their KL divergence, total and
+  generalised variances and the variance reduction per coefficient.
+- --prior-sensitivity, with --load-prior model: the tables of
+  `common.posterior_sensitivity` for the regional averages and the degree-l
+  coefficients. The prior is built from independent fields; for each
+  quantity and field the tables give the share of the posterior variance
+  that the field's prior supplies, and the factors, in the operator and the
+  Hilbert-Schmidt norms, that bound the change of the variance of the
+  estimate's error under a change of that prior, beside the noise's share.
+  Then the table of `common.prior_perturbation_sizes`. --paper-bound adds
+  the factor of the bound stated on the load space.
+- --plot-maps: grace_posterior_maps.png, the true total load, WMB's
+  estimate, the posterior mean and, with --std-samples, the pointwise
+  posterior standard deviation of the total load, estimated from that many
+  randomise-then-optimise samples; grace_covariance_maps.png, the prior and
+  posterior covariance of the total load with three points.
+
+The tables go to grace_metrics.txt, in the order above, and are printed. The
+defaults are the paper's resolution, which runs for hours;
+`FAST=1 ./run_all.sh grace_inversion` runs at lmax 64 and observation
+degree 32.
 """
 
 import argparse
 import os
-import numpy as np
 
 import matplotlib
 
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 
+import matplotlib.pyplot as plt
+import numpy as np
 
 import pygeoinf as inf
-import grace_utils as utils
 import pyslfp as sl
-from pygeoinf.symmetric_space.sphere import plot_points
+
+import common
+import figures
+from figures import COLORBAR
+
+OUTPUT_DIR = "output_plots_grace_inversion"
+METRICS_FILE = os.path.join(OUTPUT_DIR, "grace_metrics.txt")
+
+# The points of the covariance maps, (latitude, longitude), one per regime.
+# The points of the covariance maps, each on the support of a mass source:
+# the gravity experiments look at the land and the ice alone.
+# Each is named by its region: what is mapped is the total load, whichever
+# field carries it there.
+COVARIANCE_POINTS = [
+    ((-5.0, -60.0), "Amazon basin", common.LAND),
+    ((-75.0, -110.0), "West Antarctica", common.ICE),
+    ((66.0, -46.0), "Southern Greenland", common.ICE),
+]
+# The half-width of each covariance map about its point, km.
+COVARIANCE_HALF_WIDTH_KM = 1500.0
 
 
-plt.rcParams.update(
-    {
-        "font.size": 14,
-        "axes.titlesize": 16,
-        "axes.labelsize": 14,
-        "xtick.labelsize": 12,
-        "ytick.labelsize": 12,
-        "figure.titlesize": 18,
-    }
-)
-
-
-def parse_arguments():
+def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Bayesian inversion of GRACE data for total mass load."
+        description="Bayesian inversion of synthetic GRACE data, against WMB."
     )
-    # --- Output Options ---
-    parser.add_argument(
-        "--all", action="store_true", help="Enable all plotting options."
-    )
-    parser.add_argument("--plot-maps", action="store_true", help="Plot spatial maps.")
+    common.add_grace_arguments(parser)
+    # The averages are over the regions themselves, their masks unsmoothed
+    # (--smoothing-scale-km smooths them), and WMB's estimate of them is
+    # made as it is in practice (`common.wmb_estimator`).
+    parser.set_defaults(smoothing_scale_km=0.0)
+    common.add_wmb_arguments(parser)
+    common.add_qoi_arguments(parser)
+    common.add_parallel_arguments(parser)
+    parser.add_argument("--all", action="store_true", help="Every option below.")
     parser.add_argument(
         "--plot-pdfs",
         action="store_true",
-        help="Plot head-to-head analytical PDFs of regional averages (Bayesian vs WMB).",
+        help="Densities and metrics of the regional averages, Bayesian and WMB.",
     )
     parser.add_argument(
         "--plot-target-degree",
         action="store_true",
-        help="Plot corner plots and metrics for a specific spherical harmonic degree.",
+        help="Corner plot and metrics of the coefficients at --target-degree.",
     )
+    parser.add_argument("--target-degree", type=int, default=1)
     parser.add_argument(
-        "--target-degree",
-        type=int,
-        default=1,
-        help="Spherical harmonic degree to analyze (default: 1).",
-    )
-    parser.add_argument(
-        "--prior-sensitivity", action="store_true", help="Estimate prior sensitivity"
-    )
-
-    # --- Resolution & Physics Settings ---
-    parser.add_argument(
-        "--lmax", type=int, default=256, help="Exact model max SH degree."
-    )
-    parser.add_argument(
-        "--obs-degree",
-        type=int,
-        default=100,
-        help="Max SH degree of GRACE observations.",
-    )
-    parser.add_argument(
-        "--load-order", type=float, default=2.0, help="Sobolev space order."
-    )
-    parser.add_argument(
-        "--load-scale-km", type=float, default=500.0, help="Sobolev length scale."
-    )
-    parser.add_argument(
-        "--smoothing-scale-km",
-        type=float,
-        default=None,
-        help="Scale (in km) for spatial smoothing. Defaults to --load-scale-km.",
-    )
-
-    # --- Prior Settings ---
-    parser.add_argument(
-        "--direct-scale-km",
-        type=float,
-        default=250.0,
-        help="Prior correlation scale (km).",
-    )
-    parser.add_argument(
-        "--direct-std-m", type=float, default=0.01, help="Prior std dev (m EWT)."
-    )
-    parser.add_argument(
-        "--prior-order",
-        type=float,
-        default=3.0,
-        help=("Spectral order for --prior-kernel sobolev (must be > 1)."),
-    )
-    parser.add_argument(
-        "--prior-shift", type=float, default=0.0, help="Prior mean shift factor."
-    )
-    parser.add_argument(
-        "--remove-degree-1", action="store_true", help="Remove degree 1 from prior."
-    )
-
-    # --- Noise Settings ---
-    parser.add_argument(
-        "--noise-scale-factor",
-        type=float,
-        default=0.5,
-        help=("Noise correlation scale as a factor of --direct-scale-km."),
-    )
-    parser.add_argument(
-        "--snr-low-degree",
-        type=float,
-        default=10.0,
-        help=(
-            "Amplitude signal-to-noise ratio of the per-coefficient "
-            "spectra at --snr-reference-degree; together with "
-            "--snr-crossover-degree this solves the noise exponent and "
-            "amplitude in closed form ."
-        ),
-    )
-    parser.add_argument(
-        "--snr-reference-degree",
-        type=float,
-        default=2.0,
-        help="Degree at which --snr-low-degree is imposed.",
-    )
-    parser.add_argument(
-        "--snr-crossover-degree",
-        type=float,
-        default=64,
-        help=(
-            "Degree at which the per-coefficient noise and signal "
-            "variances are equal."
-        ),
-    )
-
-    # --- Parallelisation ---
-    parser.add_argument(
-        "--parallel",
+        "--prior-sensitivity",
         action="store_true",
-        help="Enable process-level parallelism at the supported call sites.",
+        help="With --load-prior model: the sensitivity of the posterior "
+        "variances of the regional averages and the target degree's "
+        "coefficients to the prior of each field "
+        "(`common.posterior_sensitivity`).",
     )
     parser.add_argument(
-        "--max-jobs",
+        "--paper-bound",
+        action="store_true",
+        help="With --prior-sensitivity and --load-prior model: beside the "
+        "factors of each field, that of the bound stated on the load space "
+        "itself, with the Hilbert-Schmidt norm of the load's prior covariance; "
+        "the norm is estimated with random probes to 2 per cent.",
+    )
+    parser.add_argument(
+        "--plot-maps", action="store_true", help="Load and covariance maps."
+    )
+    parser.add_argument(
+        "--std-samples",
         type=int,
-        default=os.cpu_count() or 1,
-        help=(
-            "Cap on the number of worker processes when --parallel is "
-            "set; call sites with fewer independent tasks use fewer. "
-            "Ignored without --parallel."
-        ),
+        default=0,
+        help="Posterior samples for the pointwise standard deviation map.",
+    )
+    args = parser.parse_args()
+    if args.all:
+        args.plot_pdfs = args.plot_target_degree = True
+        args.prior_sensitivity = args.plot_maps = True
+    return args
+
+
+# ================================================================ #
+#                        Regional averages                         #
+# ================================================================ #
+
+
+def regional_densities(
+    names,
+    prior,
+    posterior,
+    data_measure,
+    total_average,
+    wmb_average,
+    model,
+    n_jobs,
+    wmb_error=None,
+):
+    """The posterior of each regional average against its prior and against
+    WMB's estimate, whose mean is WMB applied to the data. Its width is that
+    of its whole error under the prior, the propagated noise and the error
+    on noise-free data together, if `wmb_error` (the operator of
+    `common.wmb_error_operator`) is given, and of the noise alone if not.
+    Returns the table and the figure."""
+    wmb_averages = common.dense(data_measure, wmb_average)
+    if wmb_error is not None:
+        whole = common.variances(wmb_averages) + common.variances(
+            common.dense(prior, wmb_error, n_jobs=n_jobs)
+        )
+        wmb_averages = inf.GaussianMeasure.from_standard_deviations(
+            wmb_averages.domain, np.sqrt(whole)
+        ).translate(wmb_averages.expectation)
+    posterior_averages = common.dense(posterior, total_average, n_jobs=n_jobs)
+    prior_averages = common.dense(prior, total_average, n_jobs=n_jobs)
+    truth = total_average(model)
+    prior_vars = common.variances(prior_averages)
+    posterior_vars = common.variances(posterior_averages)
+
+    lines = [
+        f"{'Region':<26} | {'KL Divergence':<15} | {'Prior Var (mm² EWT)':<19} | "
+        f"{'Post Var (mm² EWT)':<18} | {'Variance Reduction':<18}\n",
+        "-" * 106 + "\n",
+    ]
+    nrows = int(np.ceil(len(names) / 2))
+    # Sized so that the fonts of the inversion style print at about the size
+    # of a caption when the figure has nine tenths of the text width.
+    fig, axes = plt.subplots(
+        nrows=nrows, ncols=2, figsize=(8.6, 3.1 * nrows), layout="constrained"
+    )
+    axes = axes.flatten()
+    for i, name in enumerate(names):
+        select = prior_averages.domain.coordinate_selection([i])
+        prior_i = prior_averages.affine_map(select)
+        posterior_i = posterior_averages.affine_map(select)
+        kl = posterior_i.kl_divergence(prior_i)
+        lines.append(
+            f"{name:<26} | {kl:<15.2f} | {prior_vars[i]:<19.2f} | "
+            f"{posterior_vars[i]:<18.2f} | "
+            f"{common.reduction(prior_vars[i], posterior_vars[i]):>16.2f}%\n"
+        )
+        inf.plot_densities(
+            [posterior_i, wmb_averages.affine_map(select)],
+            ax=axes[i],
+            truth=truth[i],
+            xlabel="",
+            title=name,
+            labels=["Bayesian", "WMB"],
+        )
+        if i % 2 == 0:
+            axes[i].set_ylabel("Probability density")
+        else:
+            axes[i].set_ylabel("")
+        legend = axes[i].get_legend()
+        if i != 1 and legend is not None:
+            legend.remove()
+        elif legend is not None:
+            for entry in legend.get_texts():
+                label = entry.get_text()
+                entry.set_text(label[:1].upper() + label[1:])
+                entry.set_fontsize(11)
+    for ax in axes[len(names) :]:
+        ax.set_visible(False)
+    fig.supxlabel("Regional average of the total load (mm EWT)", fontsize=14)
+    return "".join(lines), fig
+
+
+# ================================================================ #
+#                     Single-degree coefficients                   #
+# ================================================================ #
+
+
+def degree_coefficients(
+    degree, components, prior, posterior, coefficients, model, n_jobs
+):
+    """The posterior of the coefficients of one degree against their prior.
+    Returns the table and the corner plot."""
+    prior_c = common.dense(prior, coefficients, n_jobs=n_jobs)
+    posterior_c = common.dense(posterior, coefficients, n_jobs=n_jobs)
+    table = (
+        f"\n\nDegree-{degree} Spherical Harmonic Coefficients\n"
+        + "=" * 65
+        + "\n"
+        + common.covariance_summary(
+            posterior_c.kl_divergence(prior_c),
+            common.covariance_matrix(prior_c),
+            common.covariance_matrix(posterior_c),
+            [name for name, _ in components],
+        )
+    )
+    fig = figures.corner_figure(
+        posterior_c,
+        truth=coefficients(model),
+        labels=[label for _, label in components],
+    )
+    return table, fig, interval_figure(
+        [name for name, _ in components],
+        common.standard_deviations(prior_c),
+        posterior_c.expectation,
+        common.standard_deviations(posterior_c),
+        coefficients(model),
     )
 
-    args = parser.parse_args()
-    return args
+
+def interval_figure(names, prior_stds, means, stds, truth):
+    """Each coefficient's prior and posterior side by side: the interval of
+    two standard deviations about the prior's mean, zero, and about the
+    posterior's, with the true value marked. The two differ by more than an
+    order of magnitude, which densities on one axis cannot show."""
+    fig, ax = plt.subplots(figsize=(6.0, 4.2), layout="constrained")
+    x = np.arange(len(names))
+    ax.errorbar(
+        x - 0.12,
+        np.zeros(len(names)),
+        yerr=2.0 * np.asarray(prior_stds),
+        fmt="none",
+        ecolor="0.6",
+        elinewidth=6,
+        label="Prior (two standard deviations)",
+    )
+    ax.errorbar(
+        x + 0.12,
+        means,
+        yerr=2.0 * np.asarray(stds),
+        fmt="none",
+        ecolor="tab:blue",
+        elinewidth=6,
+        label="Posterior (two standard deviations)",
+    )
+    ax.scatter(x + 0.12, truth, color="black", marker="x", zorder=5, label="Truth")
+    ax.set_xticks(x)
+    ax.set_xticklabels([f"$\\zeta_{{{name.strip('()')}}}$" for name in names])
+    ax.set_ylabel("Coefficient of the direct load (mm EWT)")
+    ax.axhline(0.0, color="black", linewidth=0.5)
+    ax.grid(True, axis="y", alpha=0.3)
+    ax.legend(fontsize=8)
+    return fig
+
+
+# ================================================================ #
+#                               Maps                               #
+# ================================================================ #
+
+
+def posterior_maps(state, panels, std=None):
+    """The load maps, row by row: the true load, WMB's estimate and the
+    posterior expectation, each a (field, title) in `panels`, on the colour
+    scale of the first and last of them (values beyond it saturate), then
+    the pointwise posterior standard deviation `std` on a scale of its own;
+    that panel is left empty without it. Each map has its own colour bar
+    beneath it, so that the four are drawn at one size, and the regions are
+    named once beneath the maps (`figures.map_panels`)."""
+
+    # The scale is that of the true load and the posterior expectation, the
+    # first and last panels; a panel that exceeds it more than twofold, as
+    # WMB's estimate does where the noise survives its filter, takes its own.
+    # The limit is the value that all but a two-hundredth of the grid lies
+    # within, not the largest: with the ice's std growing towards the edge
+    # of the ice sheets a few points there would set the scale for the rest.
+    def extent(field):
+        return float(np.percentile(np.abs(field.data), 99.5))
+
+    limit = max(extent(panels[0][0]), extent(panels[-1][0]))
+    maps = []
+    for field, title in panels:
+        own = extent(field) if extent(field) > 2.0 * limit else limit
+        maps.append(
+            (
+                field,
+                title,
+                "Total load (mm EWT)",
+                {"vmin": -own, "vmax": own, "cmap": "seismic"},
+            )
+        )
+    if std is not None:
+        maps.append(
+            (
+                std,
+                "Posterior standard deviation",
+                "Total load (mm EWT)",
+                {"vmin": 0.0, "vmax": extent(std), "cmap": "Blues"},
+            )
+        )
+    return figures.map_panels(
+        maps, ncols=2, fraction=0.9, state=state, regions=common.GRACE_REGIONS
+    )
+
+
+def covariance_maps(physics, prior, posterior):
+    """The posterior covariance of the total load with its value at each of
+    COVARIANCE_POINTS, as a fraction of the prior variance at the point, each
+    on an orthographic map centred on its point, which is ringed; and the
+    prior and posterior variances there, in (mm EWT)², as a line of text for
+    each point, with the reduction from the prior.
+
+    Returns (figure, text)."""
+    import cartopy.crs as ccrs
+
+    scale = physics.scale_mm**2
+    width = figures.canvas_width(1.0)
+    size = figures.print_font(width, 1.0)
+    count = len(COVARIANCE_POINTS)
+    fig = plt.figure(
+        figsize=(width, width / count + 5.5 * size / 72.0), layout="constrained"
+    )
+    half = COVARIANCE_HALF_WIDTH_KM * 1000.0
+    text = (
+        "\nVariance of the total load at the points of the covariance maps "
+        "((mm EWT)²), and its reduction from the prior\n"
+    )
+    for index, (point, label, component) in enumerate(COVARIANCE_POINTS):
+        lat, lon = point
+        ax = fig.add_subplot(
+            1,
+            count,
+            index + 1,
+            projection=ccrs.Orthographic(central_longitude=lon, central_latitude=lat),
+        )
+        _, prior_variance = common.load_point_covariance(
+            physics, prior, component, point
+        )
+        field, variance = common.load_point_covariance(
+            physics, posterior, component, point
+        )
+        text += (
+            f"  {label:<26} prior {prior_variance * scale:10.1f}, posterior "
+            f"{variance * scale:10.1f}, reduction "
+            f"{common.reduction(prior_variance, variance):6.2f}%\n"
+        )
+        # As a fraction of the prior variance at the point, so that the
+        # peak of each map is the share of that variance that remains.
+        _, image = sl.plot(
+            field / prior_variance,
+            ax=ax,
+            colorbar=True,
+            cmap="seismic",
+            symmetric=True,
+            colorbar_kwargs=COLORBAR,
+            gridlines_kwargs=figures.UNLABELLED,
+        )
+        # The covariance is local: a square about the point, not the globe.
+        ax.set_xlim(-half, half)
+        ax.set_ylim(-half, half)
+        ax.plot(
+            lon,
+            lat,
+            marker="o",
+            markersize=1.6 * size,
+            markerfacecolor="none",
+            markeredgecolor="black",
+            markeredgewidth=0.8,
+            transform=ccrs.PlateCarree(),
+            zorder=10,
+        )
+        ax.set_title(f"Total load, {label}", fontsize=size)
+        image.colorbar.set_label("Fraction of prior variance", fontsize=size)
+        figures.few_ticks(image.colorbar, size, 4, short=True)
+    return fig, text
 
 
 def main():
     args = parse_arguments()
-    if args.all:
-        args.plot_maps = args.plot_pdfs = args.plot_target_degree = (
-            args.prior_sensitivity
-        ) = True
+    rng = common.configure(args)
+    common.start_run(OUTPUT_DIR, args, metrics_file=METRICS_FILE)
+    figures.set_inversion_style()
 
-    if args.smoothing_scale_km is None:
-        args.smoothing_scale_km = args.load_scale_km
-
-    output_dir = "output_plots_grace_inversion"
-    os.makedirs(output_dir, exist_ok=True)
-    figures_to_save = {}
-
-    # ------------------ 1. EXACT MODEL SETUP ------------------
-    print(f"\nBuilding EXACT physical operators (lmax={args.lmax})...")
-    state, load_space, response_space, fp_op, ewt_mm_scale = (
-        utils.build_physics_components(args.lmax, args.load_order, args.load_scale_km)
+    print(f"Building the physics, prior and noise (lmax={args.lmax})...")
+    physics, initial_prior, prior, noise, noise_matrix, noise_info = (
+        common.grace_experiment(args, rng)
     )
+    state, load_space, scale_mm = physics.state, physics.load_space, physics.scale_mm
+    names, average = common.regional_averaging(physics, args)
 
-    initial_prior, model_prior, noise_spatial, noise_scale, noise_info = (
-        utils.build_measures(
-            state,
-            load_space,
-            args.direct_scale_km,
-            args.direct_std_m,
-            args.noise_scale_factor,
-            remove_degree_1=args.remove_degree_1,
-            prior_shift=args.prior_shift,
-            prior_order=args.prior_order,
-            snr_crossover_degree=args.snr_crossover_degree,
-            snr_low_degree=args.snr_low_degree,
-            snr_reference_degree=args.snr_reference_degree,
-            obs_degree=args.obs_degree,
+    forward = common.grace_forward_operator(physics, args)
+    total_load = common.total_load_operator(physics)
+    wmb = common.wmb_method(state, args)
+
+    print("Drawing a synthetic load and dataset...")
+    problem = inf.LinearForwardProblem(forward, error=noise)
+    model, data = problem.synthetic_model_and_data(prior, rng=rng)
+
+    # WMB's diagonal approximation of the normal operator needs a noise
+    # that is diagonal too; with the coefficients' full error covariance the
+    # normal matrix itself is assembled and factorised.
+    if noise_matrix is None:
+        preconditioner = wmb.bayesian_normal_operator_preconditioner(
+            initial_prior, noise
         )
-    )
+    else:
+        print(f"Assembling the normal matrix of {forward.codomain.dim} data...")
+        import time
 
-    region_names, avg_op, _, regions_dict = utils.get_regional_averaging(
-        state, load_space, smoothing_scale_km=args.smoothing_scale_km
-    )
-
-    # Construct the exact forward observation operator
-    total_load_op = utils.build_total_load_operator(
-        state, response_space, load_space, fp_op
-    )
-    grace_obs_op = sl.linear_operators.grace_observation_operator(
-        response_space, args.obs_degree
-    )
-    exact_forward_op = grace_obs_op @ fp_op @ total_load_op
-
-    # Build the exact data noise measure using WMB spectral mapping
-    wmb_method = sl.linear_operators.WMBMethod(state.model, args.obs_degree)
-    data_error_measure = wmb_method.load_measure_to_observation_measure(noise_spatial)
-
-    print("\nDrawing synthetic model and dataset...")
-    forward_problem = inf.LinearForwardProblem(
-        exact_forward_op, data_error_measure=data_error_measure
-    )
-    model, data = forward_problem.synthetic_model_and_data(model_prior)
-    data_measure = data_error_measure.affine_mapping(translation=data)
-    inverse_problem = inf.LinearBayesianInversion(forward_problem, model_prior)
-
-    # ------------------ 2. PRECONDITIONER SETUP ------------------
-    preconditioner = wmb_method.bayesian_normal_operator_preconditioner(
-        initial_prior, data_error_measure
-    )
-
-    # ------------------ 3. POSTERIOR SOLVE ------------------
-    print("\nSolving for posterior expectation...")
-    callback = inf.ProgressCallback()
-    solver = inf.CGSolver(callback=callback, rtol=0.01 * noise_info["std_factor"])
-
-    model_posterior = inverse_problem.model_posterior_measure(
-        data, solver, preconditioner=preconditioner
-    )
-    print(f"\nSolution reached in {solver.iterations} iterations.")
-
-    # Set up the averaging operators
-    tot_avg_op = ewt_mm_scale * avg_op @ total_load_op
-    wmb_op = wmb_method.potential_coefficient_to_load_operator(load_space)
-    wmb_avg_op = ewt_mm_scale * avg_op @ wmb_op
-
-    metrics_file = os.path.join(output_dir, "grace_metrics.txt")
-
-    if args.plot_pdfs or args.plot_target_degree:
-        print("Forming load average estimates")
-
-        wmb_avg_measure = data_measure.affine_mapping(
-            operator=wmb_avg_op
-        ).with_dense_covariance()
-
-        post_avg_measure = model_posterior.affine_mapping(
-            operator=tot_avg_op
-        ).with_dense_covariance(parallel=args.parallel, n_jobs=min(4, args.max_jobs))
-
-        prior_avg_measure = model_prior.affine_mapping(
-            operator=tot_avg_op
-        ).with_dense_covariance(parallel=args.parallel, n_jobs=min(4, args.max_jobs))
-
-        true_avg = tot_avg_op(model)
-
-        # ------------------ REGIONAL ANALYSIS ------------------
-        if args.plot_pdfs:
-            print("\nDecomposing Regional Signals...")
-
-            with open(metrics_file, "w") as f_metrics:
-                f_metrics.write(
-                    f"{'Region':<16} | {'KL Divergence':<15} | {'Prior Var (mm² EWT)':<19} | {'Post Var (mm² EWT)':<18} | {'Variance Reduction':<18}\n"
-                )
-                f_metrics.write("-" * 96 + "\n")
-
-                ncols = 2
-                nrows = int(np.ceil(len(region_names) / ncols))
-
-                fig, axes = plt.subplots(
-                    nrows=nrows,
-                    ncols=ncols,
-                    figsize=(14, 5 * nrows),
-                    layout="constrained",
-                )
-                axes_flat = axes.flatten()
-
-                for i, region in enumerate(region_names):
-                    ax = axes_flat[i]
-                    coordinate_projection = post_avg_measure.domain.subspace_projection(
-                        i
-                    )
-
-                    coord_prior = prior_avg_measure.affine_mapping(
-                        operator=coordinate_projection
-                    )
-                    coord_post = post_avg_measure.affine_mapping(
-                        operator=coordinate_projection
-                    )
-
-                    kl_div = coord_post.kl_divergence(coord_prior)
-
-                    coord_wmb = wmb_avg_measure.affine_mapping(
-                        operator=coordinate_projection
-                    )
-
-                    basis_vec = coord_prior.domain.basis_vector(0)
-                    prior_var = coord_prior.directional_variance(basis_vec)
-                    post_var = coord_post.directional_variance(basis_vec)
-
-                    var_reduction = 100.0 * (1.0 - (post_var / prior_var))
-
-                    f_metrics.write(
-                        f"{region:<16} | {kl_div:<15.2f} | {prior_var:<19.2f} | {post_var:<18.2f} | {var_reduction:>16.2f}%\n"
-                    )
-
-                    inf.plot_1d_distributions(
-                        [coord_post, coord_wmb],
-                        ax=ax,
-                        true_value=true_avg[i],
-                        xlabel="Regional Average Total Load (mm EWT)",
-                        title=f"{region}",
-                        posterior_labels=["Bayesian", "WMB"],
-                    )
-
-                    if ax.get_legend() is not None and i != 1:
-                        ax.get_legend().remove()
-
-                for j in range(i + 1, len(axes_flat)):
-                    axes_flat[j].set_visible(False)
-
-                figures_to_save["grace_regional_pdfs"] = plt.gcf()
-                print(f"  Regional metrics logged to: {metrics_file}")
-
-        # ------------------ TARGET DEGREE ANALYSIS ------------------
-        if args.plot_target_degree:
-            l = args.target_degree
-            print(f"Generating Degree-{l} Corner Plot...")
-            target_deg_op = load_space.to_coefficient_operator(l, lmin=l) * ewt_mm_scale
-
-            target_deg_prior = model_prior.affine_mapping(
-                operator=target_deg_op
-            ).with_dense_covariance(
-                parallel=args.parallel, n_jobs=min(2 * l + 1, args.max_jobs)
-            )
-
-            target_deg_post = model_posterior.affine_mapping(
-                operator=target_deg_op
-            ).with_dense_covariance(
-                parallel=args.parallel, n_jobs=min(2 * l + 1, args.max_jobs)
-            )
-
-            kl_div = target_deg_post.kl_divergence(target_deg_prior)
-
-            # --- Extract Dense Covariance Matrices ---
-            prior_cov_mat = target_deg_prior.covariance.matrix(dense=True)
-            post_cov_mat = target_deg_post.covariance.matrix(dense=True)
-
-            prior_trace = np.trace(prior_cov_mat)
-            post_trace = np.trace(post_cov_mat)
-            trace_reduction = (
-                100.0 * (1.0 - (post_trace / prior_trace)) if prior_trace > 0 else 0.0
-            )
-
-            prior_det = np.linalg.det(prior_cov_mat)
-            post_det = np.linalg.det(post_cov_mat)
-
-            # Dynamically generate component names and LaTeX labels (order: m=0, m=-1, m=1, etc.)
-            comp_names = [f"({l},0)"]
-            labels = [rf"$\zeta_{{{l},0}}$ (mm EWT)"]
-            for m in range(1, l + 1):
-                comp_names.extend([f"({l},{-m})", f"({l},{m})"])
-                labels.extend(
-                    [
-                        rf"$\zeta_{{{l},{-m}}}$ (mm EWT)",
-                        rf"$\zeta_{{{l},{m}}}$ (mm EWT)",
-                    ]
-                )
-
-            with open(metrics_file, "a") as f_metrics:
-                f_metrics.write(f"\n\nDegree-{l} Spherical Harmonic Coefficients\n")
-                f_metrics.write("=" * 65 + "\n")
-                f_metrics.write(f"Joint KL Divergence:      {kl_div:.4f} nats\n")
-                f_metrics.write(f"Prior Total Var (Trace):  {prior_trace:.4f} mm²\n")
-                f_metrics.write(f"Post Total Var (Trace):   {post_trace:.4f} mm²\n")
-                f_metrics.write(f"Overall Trace Reduction:  {trace_reduction:.2f}%\n")
-                f_metrics.write(f"Prior Generalised Var:    {prior_det:.4e}\n")
-                f_metrics.write(f"Post Generalised Var:     {post_det:.4e}\n")
-                f_metrics.write("-" * 65 + "\n")
-                f_metrics.write(
-                    f"{'Component':<18} | {'Prior Var':<12} | {'Post Var':<12} | {'Reduction'}\n"
-                )
-                f_metrics.write("-" * 65 + "\n")
-
-                for i, name in enumerate(comp_names):
-                    pr_v = prior_cov_mat[i, i]
-                    po_v = post_cov_mat[i, i]
-                    red = 100.0 * (1.0 - (po_v / pr_v)) if pr_v > 0 else 0.0
-                    f_metrics.write(
-                        f"{name:<18} | {pr_v:<12.4f} | {po_v:<12.4f} | {red:>8.2f}%\n"
-                    )
-                f_metrics.write("-" * 65 + "\n")
-
-            inf.plot_corner_distributions(
-                target_deg_post,
-                true_values=target_deg_op(model),
-                labels=labels,
-                title="",
-            )
-            figures_to_save[f"grace_degree_{l}_corner"] = plt.gcf()
-
-    # ------------------- Prior sensitivity analysis ---------------
-    if args.prior_sensitivity:
-        print("Generating Prior & Estimator Sensitivity Plots and Metrics...")
-        metrics_file = os.path.join(output_dir, "grace_metrics.txt")
-
-        # 1. Bayesian Resolution Operators
-        kalman_operator = inverse_problem.kalman_operator(
-            solver, preconditioner=preconditioner
+        start = time.perf_counter()
+        preconditioner = common.exact_preconditioner(
+            forward, prior, noise, noise_matrix=noise_matrix, n_jobs=common.jobs(args)
         )
-        exact_fwd_op = inverse_problem.forward_problem.forward_operator
+        print(f"  block built in {time.perf_counter() - start:.1f} s", flush=True)
 
-        model_resolution_operator = (
-            kalman_operator @ exact_fwd_op
-        ) - load_space.identity_operator()
+    print("Solving for the posterior...")
+    posterior, qoi_posterior, qoi_inversion = common.solve_posterior(
+        inf.LinearGaussianInversion(problem, prior),
+        data,
+        preconditioner,
+        rtol=args.qoi_rtol,
+        qoi_rtol=args.qoi_rtol,
+    )
 
-        property_resolution_operator = tot_avg_op @ model_resolution_operator
+    # The quantities of interest in mm EWT: the regional averages of the total
+    # load, their WMB estimates from the data, and the coefficients of the
+    # direct load at the target degree, in the order m = 0, 1, ..., l, then
+    # -1, ..., -l.
+    total_average = scale_mm * average @ total_load
+    wmb_load, wmb_matrix, wmb_description = common.wmb_estimator(
+        state,
+        load_space,
+        args,
+        average=scale_mm * average,
+        sharp_masks=common.grace_region_masks(state),
+        scale=scale_mm,
+    )
+    wmb_average = inf.LinearOperator.from_matrix(
+        forward.codomain, average.codomain, wmb_matrix, form="components"
+    )
+    print(wmb_description)
+    degree = args.target_degree
+    coefficients = (
+        (scale_mm / load_space.radius)
+        * load_space.coefficient_operator(lmax=degree, lmin=degree)
+        @ common.direct_load_operator(physics)
+    )
+    components = [
+        (f"({degree},{m})", rf"$\zeta_{{{degree},{m}}}$ (mm EWT)")
+        for m in list(range(degree + 1)) + list(range(-1, -degree - 1, -1))
+    ]
 
-        # 2. WMB Resolution Operator (CA - B)
-        # C = wmb_avg_op, A = exact_fwd_op, B = tot_avg_op
-        wmb_property_resolution_operator = (wmb_avg_op @ exact_fwd_op) - tot_avg_op
-
-        kernel_ratio_rows = []
-
-        with open(metrics_file, "a") as f_metrics:
-            f_metrics.write("\n\n" + "=" * 115 + "\n")
-            f_metrics.write(
-                "REGIONAL ESTIMATOR KERNEL METRICS (PRIOR-FREE COMPARISON)\n"
-            )
-            f_metrics.write("-" * 115 + "\n")
-            f_metrics.write(
-                f"{'Region':<16} | {'Target Norm':<15} | {'Bayes Err Norm':<15} | {'Bayes Ratio':<15} | {'WMB Err Norm':<15} | {'WMB Ratio':<15}\n"
-            )
-            f_metrics.write("-" * 115 + "\n")
-
-            # --- Set up a single grid figure outside the loop ---
-            nrows = len(region_names)
-            fig_sens, axes = sl.subplots(
-                nrows,
-                3,
-                figsize=(24, 5.5 * nrows),
-                gridspec_kw={"hspace": 0.15, "wspace": 0.1},
-            )
-
-            # Ensure numpy slicing works even if there is only 1 row
-            if nrows == 1:
-                axes = np.array([axes])
-
-            gl_kwargs = {"xlabel_style": {"size": 12}, "ylabel_style": {"size": 12}}
-            cb_kwargs = {"shrink": 0.8, "pad": 0.05, "orientation": "horizontal"}
-
-            for i, region in enumerate(region_names):
-                # e_i (Basis vector)
-                basis_vec = property_resolution_operator.codomain.basis_vector(i)
-
-                # Target kernel: b_i = B* e_i
-                target_vector = tot_avg_op.adjoint(basis_vec)
-
-                # Bayesian Kernel error: (KA - I)* b_i
-                bayes_res_vector = property_resolution_operator.adjoint(basis_vec)
-
-                # WMB Kernel error: (CA - B)* e_i
-                wmb_res_vector = wmb_property_resolution_operator.adjoint(basis_vec)
-
-                # Calculate norms
-                target_norm = load_space.norm(target_vector)
-                bayes_error_norm = load_space.norm(bayes_res_vector)
-                wmb_error_norm = load_space.norm(wmb_res_vector)
-
-                bayes_ratio = bayes_error_norm / target_norm if target_norm > 0 else 0.0
-                wmb_ratio = wmb_error_norm / target_norm if target_norm > 0 else 0.0
-
-                f_metrics.write(
-                    f"{region:<16} | {target_norm:<15.4e} | {bayes_error_norm:<15.4e} | {bayes_ratio:<15.4f} | {wmb_error_norm:<15.4e} | {wmb_ratio:<15.4f}\n"
-                )
-                kernel_ratio_rows.append((region, bayes_ratio, wmb_ratio))
-
-                # Normalize relative to pointwise max of the target
-                max_abs_val = np.max(np.abs(target_vector.data))
-                if max_abs_val > 0:
-                    target_normed = target_vector / max_abs_val
-                    bayes_error_pct = (bayes_res_vector / max_abs_val) * 100
-                    wmb_error_pct = (wmb_res_vector / max_abs_val) * 100
-                else:
-                    target_normed = load_space.zero
-                    bayes_error_pct = load_space.zero
-                    wmb_error_pct = load_space.zero
-
-                # --- Plot 1: Target Kernel (Left Column) ---
-                _, im_target = sl.plot(
-                    target_normed,
-                    ax=axes[i, 0],
-                    cmap="seismic",
-                    colorbar=True,
-                    symmetric=True,
-                    vmin=-1.0,
-                    vmax=1.0,
-                    colorbar_kwargs=cb_kwargs,
-                    gridlines_kwargs=gl_kwargs,
-                )
-                im_target.colorbar.set_label("Relative Amplitude", fontsize=14)
-                utils.draw_region_boundaries(state, axes[i, 0], regions_dict)
-
-                # --- Find shared max for the error plots ---
-                vmax_error = max(
-                    np.max(np.abs(bayes_error_pct.data)),
-                    np.max(np.abs(wmb_error_pct.data)),
-                )
-                if vmax_error == 0:
-                    vmax_error = 1.0
-
-                # --- Plot 2: Bayesian Kernel Error (Middle Column) ---
-                _, im_bayes = sl.plot(
-                    bayes_error_pct,
-                    ax=axes[i, 1],
-                    cmap="seismic",
-                    colorbar=True,
-                    symmetric=True,
-                    vmin=-vmax_error,
-                    vmax=vmax_error,
-                    colorbar_kwargs=cb_kwargs,
-                    gridlines_kwargs=gl_kwargs,
-                )
-                im_bayes.colorbar.set_label("Relative Error (%)", fontsize=14)
-                utils.draw_region_boundaries(state, axes[i, 1], regions_dict)
-
-                # --- Plot 3: WMB Kernel Error (Right Column) ---
-                _, im_wmb = sl.plot(
-                    wmb_error_pct,
-                    ax=axes[i, 2],
-                    cmap="seismic",
-                    colorbar=True,
-                    symmetric=True,
-                    vmin=-vmax_error,
-                    vmax=vmax_error,
-                    colorbar_kwargs=cb_kwargs,
-                    gridlines_kwargs=gl_kwargs,
-                )
-                im_wmb.colorbar.set_label("Relative Error (%)", fontsize=14)
-                utils.draw_region_boundaries(state, axes[i, 2], regions_dict)
-
-            # --- Apply Grid Layout Titles and Row Annotations ---
-            col_labels = ["Target Kernel", "Bayesian Kernel Error", "WMB Kernel Error"]
-            for j, label in enumerate(col_labels):
-                axes[0, j].set_title(label, fontsize=16, fontweight="bold", pad=20)
-
-            for i, region in enumerate(region_names):
-                axes[i, 0].annotate(
-                    region,
-                    xy=(-0.1, 0.5),
-                    xycoords="axes fraction",
-                    fontsize=16,
-                    fontweight="bold",
-                    va="center",
-                    ha="center",
-                    rotation=90,
-                )
-
-            # Save the composite dynamically scaled figure
-            figures_to_save["estimator_kernels_regions_all"] = fig_sens
-
-        # ------------------ TARGET DEGREE KERNEL ERROR ------------------
-        l = args.target_degree
-        print(f"  Evaluating Degree-{l} Estimator Kernels...")
-        target_deg_op = load_space.to_coefficient_operator(l, lmin=l) * ewt_mm_scale
-        target_deg_resolution_operator = target_deg_op @ model_resolution_operator
-
-        # Dynamically generate component names
-        comp_names = [f"({l},0)"]
-        for m in range(1, l + 1):
-            comp_names.extend([f"({l},{-m})", f"({l},{m})"])
-
-        deg_kernel_ratio_rows = []
-
-        with open(metrics_file, "a") as f_metrics:
-            f_metrics.write("\n\n" + "=" * 80 + "\n")
-            f_metrics.write(f"DEGREE-{l} ESTIMATOR KERNEL METRICS (BAYESIAN ONLY)\n")
-            f_metrics.write("-" * 80 + "\n")
-            f_metrics.write(
-                f"{'Component':<16} | {'Target Norm':<15} | {'Bayes Err Norm':<15} | {'Bayes Ratio':<15}\n"
-            )
-            f_metrics.write("-" * 80 + "\n")
-
-            # --- 1. Set up a dynamic grid figure outside the loop ---
-            nrows = len(comp_names)
-            fig_sens, axes = sl.subplots(
-                nrows,
-                3,
-                figsize=(24, 5.5 * nrows),
-                gridspec_kw={"hspace": 0.15, "wspace": 0.1},
-            )
-
-            # Ensure numpy slicing works even if there is only 1 row
-            if nrows == 1:
-                axes = np.array([axes])
-
-            gl_kwargs = {"xlabel_style": {"size": 12}, "ylabel_style": {"size": 12}}
-            cb_kwargs = {"shrink": 0.8, "pad": 0.05, "orientation": "horizontal"}
-
-            for i, comp_name in enumerate(comp_names):
-                # e_i (Basis vector)
-                basis_vec = target_deg_resolution_operator.codomain.basis_vector(i)
-
-                # Extract Target and Bayes Error spatial vectors
-                target_vector = target_deg_op.adjoint(basis_vec)
-                bayes_res_vector = target_deg_resolution_operator.adjoint(basis_vec)
-
-                # Calculate the Bayesian Kernel directly
-                bayes_kernel_vector = target_vector + bayes_res_vector
-
-                target_norm = load_space.norm(target_vector)
-                bayes_error_norm = load_space.norm(bayes_res_vector)
-
-                bayes_ratio = bayes_error_norm / target_norm if target_norm > 0 else 0.0
-
-                f_metrics.write(
-                    f"{comp_name:<16} | {target_norm:<15.4e} | {bayes_error_norm:<15.4e} | {bayes_ratio:<15.4f}\n"
-                )
-                deg_kernel_ratio_rows.append((comp_name, bayes_ratio))
-
-                # Normalize relative to pointwise max of the target for plotting
-                max_abs_val = np.max(np.abs(target_vector.data))
-                if max_abs_val > 0:
-                    target_normed = target_vector / max_abs_val
-                    bayes_kernel_normed = bayes_kernel_vector / max_abs_val
-                    bayes_error_pct = (bayes_res_vector / max_abs_val) * 100
-                else:
-                    target_normed = load_space.zero
-                    bayes_kernel_normed = load_space.zero
-                    bayes_error_pct = load_space.zero
-
-                # --- Plot 1: Target Kernel (Left Column) ---
-                _, im_target = sl.plot(
-                    target_normed,
-                    ax=axes[i, 0],
-                    cmap="seismic",
-                    colorbar=True,
-                    symmetric=True,
-                    vmin=-1.0,
-                    vmax=1.0,
-                    colorbar_kwargs=cb_kwargs,
-                    gridlines_kwargs=gl_kwargs,
-                )
-                im_target.colorbar.set_label("Relative Amplitude", fontsize=14)
-                utils.draw_region_boundaries(state, axes[i, 0], regions_dict)
-
-                # --- Plot 2: Bayesian Kernel (Middle Column) ---
-                _, im_bayes_k = sl.plot(
-                    bayes_kernel_normed,
-                    ax=axes[i, 1],
-                    cmap="seismic",
-                    colorbar=True,
-                    symmetric=True,
-                    vmin=-1.0,
-                    vmax=1.0,
-                    colorbar_kwargs=cb_kwargs,
-                    gridlines_kwargs=gl_kwargs,
-                )
-                im_bayes_k.colorbar.set_label("Relative Amplitude", fontsize=14)
-                utils.draw_region_boundaries(state, axes[i, 1], regions_dict)
-
-                # --- Plot 3: Bayesian Kernel Error (Right Column) ---
-                vmax_error = np.max(np.abs(bayes_error_pct.data))
-                if vmax_error == 0:
-                    vmax_error = 1.0
-
-                _, im_bayes_err = sl.plot(
-                    bayes_error_pct,
-                    ax=axes[i, 2],
-                    cmap="seismic",
-                    colorbar=True,
-                    symmetric=True,
-                    vmin=-vmax_error,
-                    vmax=vmax_error,
-                    colorbar_kwargs=cb_kwargs,
-                    gridlines_kwargs=gl_kwargs,
-                )
-                im_bayes_err.colorbar.set_label("Relative Error (%)", fontsize=14)
-                utils.draw_region_boundaries(state, axes[i, 2], regions_dict)
-
-            # --- 2. Apply Grid Layout Titles and Row Annotations ---
-            col_labels = ["Target Kernel", "Bayesian Kernel", "Kernel Error"]
-            for j, label in enumerate(col_labels):
-                axes[0, j].set_title(label, fontsize=16, fontweight="bold", pad=20)
-
-            for i, comp_name in enumerate(comp_names):
-                axes[i, 0].annotate(
-                    f"Component {comp_name}",
-                    xy=(-0.1, 0.5),
-                    xycoords="axes fraction",
-                    fontsize=16,
-                    fontweight="bold",
-                    va="center",
-                    ha="center",
-                    rotation=90,
-                )
-
-            # Save the composite dynamically scaled figure
-            figures_to_save[f"estimator_kernels_deg{l}_all"] = fig_sens
-
-        figures_to_save["estimator_kernel_ratios"] = utils.plot_kernel_error_ratios(
-            kernel_ratio_rows,
-            degree_rows=deg_kernel_ratio_rows,
-            degree_label=f"degree {l} (Bayesian only)",
+    output, metrics = {}, []
+    if args.plot_pdfs:
+        print("Regional averages...")
+        table, output["grace_regional_pdfs.png"] = regional_densities(
+            names,
+            prior,
+            qoi_posterior,
+            noise.translate(data),
+            total_average,
+            wmb_average,
+            model,
+            common.jobs(args, len(names)),
+            wmb_error=common.wmb_error_operator(
+                physics, scale_mm * average, wmb_average, args
+            ),
         )
+        metrics.append(table)
 
-    # ------------------ MAPS ------------------
+    if args.plot_target_degree and args.remove_degree_1 and degree == 1:
+        # The conditioned prior fixes these coefficients at zero, so neither
+        # they nor their posterior have a density.
+        print("Degree-1 coefficients are zero under --remove-degree-1; skipped.")
+    elif args.plot_target_degree:
+        print(f"Degree-{degree} coefficients...")
+        (
+            table,
+            output[f"grace_degree_{degree}_corner.png"],
+            output[f"grace_degree_{degree}_intervals.png"],
+        ) = degree_coefficients(
+            degree,
+            components,
+            prior,
+            qoi_posterior,
+            coefficients,
+            model,
+            common.jobs(args, 2 * degree + 1),
+        )
+        metrics.append(table)
+
+    independent = noise_info.get("independent")
+    if args.prior_sensitivity and independent is None:
+        print("--prior-sensitivity needs --load-prior model; skipped.")
+    elif args.prior_sensitivity:
+        print("Prior sensitivity, field by field...")
+        model_hs = None
+        if args.paper_bound:
+            # A generator of its own, so that the draws that follow do not
+            # depend on the option.
+            model_hs = prior.hilbert_schmidt_norm(
+                method="stochastic",
+                rtol=0.02,
+                rng=np.random.default_rng(None if args.seed is None else args.seed + 1),
+            )
+        for title, target, labels in (
+            ("regional averages of the total load (mm EWT)", total_average, names),
+            (
+                f"degree-{degree} coefficients of the direct load (mm EWT)",
+                coefficients,
+                [name for name, _ in components],
+            ),
+        ):
+            metrics.append(
+                common.posterior_sensitivity(
+                    target,
+                    qoi_inversion,
+                    independent,
+                    labels,
+                    title=title,
+                    model_hs=model_hs,
+                )
+            )
+        # WMB's estimate of the same averages, in the same terms. It states
+        # no variance for its leakage, so the shares are of the whole of its
+        # error variance under the prior.
+        metrics.append(
+            common.prior_sensitivity(
+                common.wmb_error_operator(
+                    physics, scale_mm * average, wmb_average, args
+                ),
+                wmb_average,
+                noise,
+                independent,
+                names,
+                title="WMB's regional averages of the total load (mm EWT); "
+                "the std is that of its error under the prior",
+            )
+        )
+        metrics.append(common.prior_perturbation_sizes(independent))
+
+    if metrics:
+        text = "".join(metrics)
+        common.write_metrics(METRICS_FILE, text)
+        print(text)
+        print(f"saved {METRICS_FILE}")
+
     if args.plot_maps:
-        print("Generating spatial maps...")
-        cmap = "seismic"
-
-        total_load_prior = model_prior.affine_mapping(operator=total_load_op)
-        total_load_posterior = model_posterior.affine_mapping(operator=total_load_op)
-
-        true_model = total_load_op(model)
-        post_model = total_load_posterior.expectation
-
-        wmb_inv_op = wmb_method.potential_coefficient_to_load_operator(load_space)
-        wmb_estimate = wmb_inv_op(data)
-
-        # Smooth the WMB map at the noise-dominated scale: heat kernel
-        # with half-power at the SNR crossover degree when available,
-        # otherwise the legacy 2 x noise-correlation-scale choice.
-        plot_scale = noise_info["plot_smoothing_scale"] or 2 * noise_scale
-        smoothing_operator = load_space.heat_kernel_gaussian_measure(
-            plot_scale
-        ).covariance
-        smoothed_wmb_estimate = smoothing_operator(wmb_estimate)
-
-        vmax = max(
-            np.max(np.abs(true_model.data * ewt_mm_scale)),
-            np.max(np.abs(post_model.data * ewt_mm_scale)),
-            np.max(np.abs(wmb_estimate.data * ewt_mm_scale)),
-        )
-
-        fig_maps, axes = sl.subplots(
-            2, 2, figsize=(18, 10), gridspec_kw={"hspace": 0.10}
-        )
-
-        gl_kwargs = {
-            "xlabel_style": {"size": 12},
-            "ylabel_style": {"size": 12},
-        }
-
-        # 1. True total load
-        _, im = sl.plot(
-            true_model * ewt_mm_scale,
-            ax=axes[0, 0],
-            colorbar=False,
-            vmin=-vmax,
-            vmax=vmax,
-            cmap=cmap,
-            gridlines_kwargs=gl_kwargs,
-        )
-        axes[0, 0].set_title("True Total Load", fontsize=16)
-
-        # 2. WMB Estimate
-        sl.plot(
-            wmb_estimate * ewt_mm_scale,
-            ax=axes[0, 1],
-            colorbar=False,
-            vmin=-vmax,
-            vmax=vmax,
-            cmap=cmap,
-            gridlines_kwargs=gl_kwargs,
-        )
-        axes[0, 1].set_title("WMB Estimate", fontsize=16)
-
-        # 3. Smoothed WMB Estimate
-        sl.plot(
-            smoothed_wmb_estimate * ewt_mm_scale,
-            ax=axes[1, 0],
-            colorbar=False,
-            vmin=-vmax,
-            vmax=vmax,
-            cmap=cmap,
-            gridlines_kwargs=gl_kwargs,
-        )
-        axes[1, 0].set_title("Smoothed WMB Estimate", fontsize=16)
-
-        # 4. Bayesian Posterior
-        sl.plot(
-            post_model * ewt_mm_scale,
-            ax=axes[1, 1],
-            colorbar=False,
-            vmin=-vmax,
-            vmax=vmax,
-            cmap=cmap,
-            gridlines_kwargs=gl_kwargs,
-        )
-        axes[1, 1].set_title("Bayesian Posterior", fontsize=16)
-
-        for ax in axes.flatten():
-            utils.draw_region_boundaries(state, ax, regions_dict)
-
-        cb = fig_maps.colorbar(
-            im, ax=axes.ravel().tolist(), orientation="horizontal", shrink=0.6, pad=0.05
-        )
-        cb.set_label("Load (mm EWT)", fontsize=16)
-        cb.ax.tick_params(labelsize=14)
-
-        figures_to_save["grace_posterior_maps"] = fig_maps
-
-        # ==============================================================
-        # 3x2 Covariance Maps
-        # ==============================================================
-
-        # Define three distinct, deterministic points representing different geophysical regimes
-        point_ocean = (30.0, -45.0)  # Open Ocean (North Atlantic)
-        point_hydro = (-5.0, -60.0)  # Hydrology (Amazon Basin)
-        point_polar = (-75.0, -110.0)  # Ice Mass (West Antarctica)
-
-        points_to_plot = [
-            (point_ocean, "Ocean"),
-            (point_hydro, "Hydrology (Amazon)"),
-            (point_polar, "Ice (WAIS)"),
+        print("Maps...")
+        posterior_total = qoi_posterior.affine_map(total_load)
+        panels = [
+            (total_load(model), "True total load"),
+            (wmb_load(data), "WMB estimate"),
+            (posterior_total.expectation, "Posterior expectation"),
         ]
-
-        fig_maps, axes = sl.subplots(
-            3, 2, figsize=(16, 15), gridspec_kw={"hspace": 0.1}
+        std = None
+        if args.std_samples > 0:
+            print(
+                f"Pointwise standard deviation from {args.std_samples} "
+                "posterior samples..."
+            )
+            # The samples are randomise-then-optimise draws of the posterior
+            # at the expectation's tolerance, each taken to the total load.
+            std = posterior.affine_map(total_load).sample_pointwise_std(
+                args.std_samples, rng=rng, n_jobs=common.jobs(args)
+            )
+            std = std * scale_mm
+        output["grace_posterior_maps.png"] = posterior_maps(
+            state, [(field * scale_mm, title) for field, title in panels], std
         )
-
-        def plot_covariance_map(cov_data, ax, pt, title):
-            """Helper function to keep plotting code clean and DRY."""
-            _, im_cov = sl.plot(
-                cov_data * ewt_mm_scale**2,
-                ax=ax,
-                colorbar=True,
-                cmap="seismic",
-                symmetric=True,
-                colorbar_kwargs={
-                    "shrink": 0.8,
-                    "pad": 0.05,
-                    "orientation": "horizontal",
-                },
-                gridlines_kwargs=gl_kwargs,
+        if physics.fields is not None:
+            output["grace_covariance_maps.png"], text = covariance_maps(
+                physics, prior, qoi_posterior
             )
-            ax.set_title(title, fontsize=16)
+            common.write_metrics(METRICS_FILE, text)
+            print(text)
 
-            plot_points([pt], ax=ax, color="black", gridlines=False)
-
-            im_cov.colorbar.set_label("Covariance (mm² EWT)", fontsize=14)
-            im_cov.colorbar.ax.tick_params(labelsize=12)
-
-        for row_idx, (pt, label) in enumerate(points_to_plot):
-            prior_cov = total_load_prior.two_point_covariance(pt)
-            post_cov = total_load_posterior.two_point_covariance(pt)
-
-            plot_covariance_map(
-                prior_cov, axes[row_idx, 0], pt, f"Prior Covariance: {label}"
-            )
-            plot_covariance_map(
-                post_cov, axes[row_idx, 1], pt, f"Posterior Covariance: {label}"
-            )
-
-        figures_to_save["grace_covariance_maps"] = fig_maps
-
-    # ------------------ SAVE ALL FIGURES ------------------
-    if figures_to_save:
-        print(f"\nSaving {len(figures_to_save)} plots to '{output_dir}/'...")
-        for name, fig in figures_to_save.items():
-            filepath = os.path.join(output_dir, f"{name}.png")
-            fig.savefig(filepath, dpi=300, bbox_inches="tight")
-            print(f"  Saved: {filepath}")
-            plt.close(fig)
+    common.save_figures(output, OUTPUT_DIR, dpi=300)
 
 
 if __name__ == "__main__":

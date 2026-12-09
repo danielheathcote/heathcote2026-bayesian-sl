@@ -17,3 +17,7 @@ output_plots_*/
 
 # The paper itself is not part of the repository
 Bayesian_Paper.pdf
+
+# Logs and collected results of scripts/server_runs.sh
+logs/
+results/
